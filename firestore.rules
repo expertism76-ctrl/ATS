@@ -1,0 +1,419 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'expertism76@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isBoundedStringList(listVal, maxItems) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 120));
+    }
+
+    function isBoundedMapList(listVal, maxItems) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        (listVal.size() == 0 || listVal[0] is map);
+    }
+
+    function isValidDocRef(docRef) {
+      return docRef is map &&
+        docRef.keys().hasAll(['fileName', 'url', 'sizeBytes', 'uploadedAt']) &&
+        docRef.keys().hasOnly(['fileName', 'url', 'sizeBytes', 'uploadedAt']) &&
+        docRef.fileName is string && docRef.fileName.size() <= 200 &&
+        docRef.url is string && docRef.url.size() <= 400 &&
+        docRef.sizeBytes is number && docRef.sizeBytes >= 0 && docRef.sizeBytes <= 25000000 &&
+        docRef.uploadedAt is string && docRef.uploadedAt.size() <= 60;
+    }
+
+    function isValidCandidate(data) {
+      return data.keys().hasAll([
+          'ownerId', 'candidateNumber', 'fullName', 'currentTitle', 'email',
+          'whatsappPhone', 'secondPhone', 'linkedinUrl', 'githubUrl', 'portfolioUrl',
+          'suburb', 'city', 'state', 'location', 'citizenship', 'passportNumber',
+          'idNumber', 'dateOfBirth', 'noticePeriod', 'currentSalary', 'salaryFrequency',
+          'desiredCompensation', 'yearsExperience', 'summary', 'speculativePitch',
+          'skills', 'workHistory', 'education', 'certifications', 'languages',
+          'sourceFileName', 'stage', 'assignedJobId', 'assignedClientName',
+          'recruiterNotes', 'formattedResumeDoc', 'candidateSummaryDoc',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'candidateNumber', 'fullName', 'currentTitle', 'email',
+          'whatsappPhone', 'secondPhone', 'linkedinUrl', 'githubUrl', 'portfolioUrl',
+          'suburb', 'city', 'state', 'location', 'citizenship', 'passportNumber',
+          'idNumber', 'dateOfBirth', 'noticePeriod', 'currentSalary', 'salaryFrequency',
+          'desiredCompensation', 'yearsExperience', 'summary', 'speculativePitch',
+          'skills', 'workHistory', 'education', 'certifications', 'languages',
+          'sourceFileName', 'stage', 'assignedJobId', 'assignedClientName',
+          'recruiterNotes', 'formattedResumeDoc', 'candidateSummaryDoc',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.candidateNumber is string && data.candidateNumber.size() >= 1 && data.candidateNumber.size() <= 40 &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        data.currentTitle is string && data.currentTitle.size() <= 120 &&
+        data.email is string && data.email.size() <= 160 &&
+        data.whatsappPhone is string && data.whatsappPhone.size() <= 40 &&
+        data.secondPhone is string && data.secondPhone.size() <= 40 &&
+        data.linkedinUrl is string && data.linkedinUrl.size() <= 300 &&
+        data.githubUrl is string && data.githubUrl.size() <= 300 &&
+        data.portfolioUrl is string && data.portfolioUrl.size() <= 300 &&
+        data.suburb is string && data.suburb.size() <= 120 &&
+        data.city is string && data.city.size() <= 120 &&
+        data.state is string && data.state.size() <= 120 &&
+        data.location is string && data.location.size() <= 160 &&
+        data.citizenship is string && data.citizenship.size() <= 80 &&
+        data.passportNumber is string && data.passportNumber.size() <= 60 &&
+        data.idNumber is string && data.idNumber.size() <= 60 &&
+        data.dateOfBirth is string && data.dateOfBirth.size() <= 40 &&
+        data.noticePeriod in ['', 'Immediately Available', '2 Weeks', '30 Days', '1 Calendar Month'] &&
+        data.currentSalary is number && data.currentSalary >= 0 && data.currentSalary <= 100000000 &&
+        data.salaryFrequency in ['', 'Per Month', 'Per Hour'] &&
+        data.desiredCompensation is string && data.desiredCompensation.size() <= 80 &&
+        data.yearsExperience is number && data.yearsExperience >= 0 && data.yearsExperience <= 70 &&
+        data.summary is string && data.summary.size() <= 3000 &&
+        data.speculativePitch is string && data.speculativePitch.size() <= 3000 &&
+        isBoundedStringList(data.skills, 30) &&
+        isBoundedMapList(data.workHistory, 15) &&
+        isBoundedMapList(data.education, 10) &&
+        isBoundedStringList(data.certifications, 15) &&
+        isBoundedStringList(data.languages, 10) &&
+        data.sourceFileName is string && data.sourceFileName.size() <= 200 &&
+        data.stage in ['Sourced', 'Screening', 'Submitted', 'Interviewing', 'Offer', 'Placed', 'Archived'] &&
+        data.assignedJobId is string && data.assignedJobId.size() <= 128 &&
+        (data.assignedJobId == '' || isValidId(data.assignedJobId)) &&
+        data.assignedClientName is string && data.assignedClientName.size() <= 120 &&
+        data.recruiterNotes is string && data.recruiterNotes.size() <= 4000 &&
+        isValidDocRef(data.formattedResumeDoc) &&
+        isValidDocRef(data.candidateSummaryDoc) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidJob(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'jobType', 'clientId', 'clientName', 'department', 'location',
+          'employmentType', 'compensationRange', 'feePercentage', 'status',
+          'priority', 'description', 'requiredSkills', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'title', 'jobType', 'clientId', 'clientName', 'department', 'location',
+          'employmentType', 'compensationRange', 'feePercentage', 'status',
+          'priority', 'description', 'requiredSkills', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.jobType in ['Live Job', 'Lead'] &&
+        isValidId(data.clientId) &&
+        data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120 &&
+        data.department is string && data.department.size() <= 80 &&
+        data.location is string && data.location.size() <= 120 &&
+        data.employmentType in ['Full-Time', 'Contract', 'Retained Search', 'Fractional'] &&
+        data.compensationRange is string && data.compensationRange.size() <= 80 &&
+        data.feePercentage is number && data.feePercentage >= 0 && data.feePercentage <= 100 &&
+        data.status in ['Open', 'Interviewing', 'Offer Pending', 'Filled', 'On Hold', 'Archived'] &&
+        data.priority in ['Urgent', 'High', 'Normal'] &&
+        data.description is string && data.description.size() <= 5000 &&
+        isBoundedStringList(data.requiredSkills, 25) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidClient(data) {
+      return data.keys().hasAll([
+          'ownerId', 'companyName', 'relationshipType', 'pipelineStage',
+          'industry', 'website', 'location', 'primaryContactName',
+          'primaryContactTitle', 'primaryContactEmail', 'primaryContactPhone',
+          'estimatedDealValue', 'feeTerms', 'nextFollowUp', 'notes',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'companyName', 'relationshipType', 'pipelineStage',
+          'industry', 'website', 'location', 'primaryContactName',
+          'primaryContactTitle', 'primaryContactEmail', 'primaryContactPhone',
+          'estimatedDealValue', 'feeTerms', 'nextFollowUp', 'notes',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 140 &&
+        data.relationshipType in ['Lead', 'Customer'] &&
+        data.pipelineStage in ['New Lead', 'Discovery', 'Proposal Sent', 'Negotiation', 'Active Client', 'Retained', 'Inactive'] &&
+        data.industry is string && data.industry.size() <= 100 &&
+        data.website is string && data.website.size() <= 250 &&
+        data.location is string && data.location.size() <= 120 &&
+        data.primaryContactName is string && data.primaryContactName.size() <= 120 &&
+        data.primaryContactTitle is string && data.primaryContactTitle.size() <= 120 &&
+        data.primaryContactEmail is string && data.primaryContactEmail.size() <= 160 &&
+        data.primaryContactPhone is string && data.primaryContactPhone.size() <= 40 &&
+        data.estimatedDealValue is number && data.estimatedDealValue >= 0 && data.estimatedDealValue <= 100000000 &&
+        data.feeTerms is string && data.feeTerms.size() <= 120 &&
+        data.nextFollowUp is string && data.nextFollowUp.size() <= 40 &&
+        data.notes is string && data.notes.size() <= 4000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubmission(data) {
+      return data.keys().hasAll([
+          'ownerId', 'jobId', 'jobTitle', 'jobType', 'clientId', 'clientName',
+          'candidateId', 'candidateName', 'candidateNumber', 'recipientEmail',
+          'emailTemplateId', 'emailSubject', 'emailBody', 'attachedDocType',
+          'attachedDocName', 'attachedDocUrl', 'status', 'submittedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'jobId', 'jobTitle', 'jobType', 'clientId', 'clientName',
+          'candidateId', 'candidateName', 'candidateNumber', 'recipientEmail',
+          'emailTemplateId', 'emailSubject', 'emailBody', 'attachedDocType',
+          'attachedDocName', 'attachedDocUrl', 'status', 'submittedAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.jobId) &&
+        data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 140 &&
+        data.jobType in ['Live Job', 'Lead'] &&
+        isValidId(data.clientId) &&
+        data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120 &&
+        isValidId(data.candidateId) &&
+        data.candidateName is string && data.candidateName.size() >= 1 && data.candidateName.size() <= 120 &&
+        data.candidateNumber is string && data.candidateNumber.size() >= 1 && data.candidateNumber.size() <= 40 &&
+        data.recipientEmail is string && data.recipientEmail.size() <= 160 &&
+        data.emailTemplateId is string && data.emailTemplateId.size() <= 128 &&
+        data.emailSubject is string && data.emailSubject.size() >= 1 && data.emailSubject.size() <= 240 &&
+        data.emailBody is string && data.emailBody.size() >= 1 && data.emailBody.size() <= 6000 &&
+        data.attachedDocType in ['formatted_resume', 'candidate_summary'] &&
+        data.attachedDocName is string && data.attachedDocName.size() <= 200 &&
+        data.attachedDocUrl is string && data.attachedDocUrl.size() <= 400 &&
+        data.status in ['Submitted', 'Shortlisted', 'Interviewing', 'Offer', 'Placed', 'Rejected', 'Withdrawn'] &&
+        data.submittedAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEmailTemplate(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'targetJobType', 'isDefault', 'subject', 'body', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'name', 'targetJobType', 'isDefault', 'subject', 'body', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.targetJobType in ['Live Job', 'Lead'] &&
+        data.isDefault is bool &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 240 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 6000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidActivity(data) {
+      return data.keys().hasAll([
+          'ownerId', 'entityType', 'entityId', 'entityName', 'actionType', 'summary', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'entityType', 'entityId', 'entityName', 'actionType', 'summary', 'createdAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.entityType in ['Candidate', 'Client', 'Job', 'Submission'] &&
+        isValidId(data.entityId) &&
+        data.entityName is string && data.entityName.size() >= 1 && data.entityName.size() <= 140 &&
+        data.actionType in [
+          'CV Parsed', 'Stage Updated', 'Note Logged', 'Client Call',
+          'Lead Converted', 'Resume Generated', 'Job Created',
+          'Document Uploaded', 'Word Doc Exported', 'Candidate Submitted'
+        ] &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 500 &&
+        data.createdAt is timestamp;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    match /candidates/{candidateId} {
+      allow get: if isSignedIn() && isValidId(candidateId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(candidateId) &&
+        isValidCandidate(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().assignedJobId == '' || exists(/databases/$(database)/documents/jobs/$(incoming().assignedJobId)));
+      allow update: if isVerifiedUser() &&
+        isValidId(candidateId) &&
+        isValidCandidate(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        (existing().stage != 'Archived' || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().assignedJobId == '' || incoming().assignedJobId == existing().assignedJobId || exists(/databases/$(database)/documents/jobs/$(incoming().assignedJobId))) &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['stage', 'assignedJobId', 'assignedClientName', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['formattedResumeDoc', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['candidateSummaryDoc', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'candidateNumber', 'fullName', 'currentTitle', 'email',
+            'whatsappPhone', 'secondPhone', 'linkedinUrl', 'githubUrl', 'portfolioUrl',
+            'suburb', 'city', 'state', 'location', 'citizenship', 'passportNumber',
+            'idNumber', 'dateOfBirth', 'noticePeriod', 'currentSalary', 'salaryFrequency',
+            'desiredCompensation', 'yearsExperience', 'summary', 'speculativePitch',
+            'skills', 'workHistory', 'education', 'certifications', 'languages',
+            'sourceFileName', 'stage', 'assignedJobId', 'assignedClientName',
+            'recruiterNotes', 'formattedResumeDoc', 'candidateSummaryDoc', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(candidateId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /jobs/{jobId} {
+      allow get: if isSignedIn() && isValidId(jobId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(jobId) &&
+        isValidJob(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/clients/$(incoming().clientId));
+      allow update: if isVerifiedUser() &&
+        isValidId(jobId) &&
+        isValidJob(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        (existing().status != 'Archived' || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().clientId == existing().clientId || exists(/databases/$(database)/documents/clients/$(incoming().clientId))) &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'priority', 'jobType', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'jobType', 'clientId', 'clientName', 'department', 'location',
+            'employmentType', 'compensationRange', 'feePercentage', 'status',
+            'priority', 'description', 'requiredSkills', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(jobId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /clients/{clientId} {
+      allow get: if isSignedIn() && isValidId(clientId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(clientId) &&
+        isValidClient(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(clientId) &&
+        isValidClient(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        (existing().pipelineStage != 'Inactive' || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['relationshipType', 'pipelineStage', 'nextFollowUp', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'companyName', 'relationshipType', 'pipelineStage', 'industry',
+            'website', 'location', 'primaryContactName', 'primaryContactTitle',
+            'primaryContactEmail', 'primaryContactPhone', 'estimatedDealValue',
+            'feeTerms', 'nextFollowUp', 'notes', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(clientId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /submissions/{submissionId} {
+      allow get: if isSignedIn() && isValidId(submissionId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(submissionId) &&
+        isValidSubmission(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().submittedAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/jobs/$(incoming().jobId)) &&
+        exists(/databases/$(database)/documents/candidates/$(incoming().candidateId));
+      allow update: if isVerifiedUser() &&
+        isValidId(submissionId) &&
+        isValidSubmission(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().jobId == existing().jobId &&
+        incoming().candidateId == existing().candidateId &&
+        incoming().submittedAt == existing().submittedAt &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']));
+      allow delete: if isVerifiedUser() && isValidId(submissionId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /emailTemplates/{templateId} {
+      allow get: if isSignedIn() && isValidId(templateId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(templateId) &&
+        isValidEmailTemplate(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(templateId) &&
+        isValidEmailTemplate(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetJobType', 'isDefault', 'subject', 'body', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(templateId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /activities/{activityId} {
+      allow get: if isSignedIn() && isValidId(activityId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(activityId) &&
+        isValidActivity(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(activityId) && isAdmin() && isValidActivity(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt;
+      allow delete: if isVerifiedUser() && isValidId(activityId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}

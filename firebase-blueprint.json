@@ -1,0 +1,790 @@
+{
+  "entities": {
+    "Candidate": {
+      "title": "Candidate",
+      "description": "Candidate profile in the Expertism ATS populated manually or via AI CV parsing, including South African compliance fields, discreet marketing summaries, and PDF document links.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the recruiter who owns this candidate record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "candidateNumber": {
+          "type": "string",
+          "description": "Unique agency candidate reference number for discreet client marketing.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Full name of the candidate.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "currentTitle": {
+          "type": "string",
+          "description": "Most recent or current job title.",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "description": "Primary email address of the candidate.",
+          "maxLength": 160
+        },
+        "whatsappPhone": {
+          "type": "string",
+          "description": "WhatsApp / mobile contact number.",
+          "maxLength": 40
+        },
+        "secondPhone": {
+          "type": "string",
+          "description": "Secondary contact number.",
+          "maxLength": 40
+        },
+        "linkedinUrl": {
+          "type": "string",
+          "description": "LinkedIn profile URL.",
+          "maxLength": 300
+        },
+        "githubUrl": {
+          "type": "string",
+          "description": "GitHub profile URL.",
+          "maxLength": 300
+        },
+        "portfolioUrl": {
+          "type": "string",
+          "description": "Personal website or portfolio URL.",
+          "maxLength": 300
+        },
+        "suburb": {
+          "type": "string",
+          "description": "Residential suburb.",
+          "maxLength": 120
+        },
+        "city": {
+          "type": "string",
+          "description": "Residential city.",
+          "maxLength": 120
+        },
+        "state": {
+          "type": "string",
+          "description": "State or province.",
+          "maxLength": 120
+        },
+        "location": {
+          "type": "string",
+          "description": "Combined display location.",
+          "maxLength": 160
+        },
+        "citizenship": {
+          "type": "string",
+          "description": "Country of citizenship.",
+          "maxLength": 80
+        },
+        "passportNumber": {
+          "type": "string",
+          "description": "Passport number (used for non-South African citizens).",
+          "maxLength": 60
+        },
+        "idNumber": {
+          "type": "string",
+          "description": "South African or national ID number.",
+          "maxLength": 60
+        },
+        "dateOfBirth": {
+          "type": "string",
+          "description": "Date of birth.",
+          "maxLength": 40
+        },
+        "noticePeriod": {
+          "type": "string",
+          "description": "Candidate notice period.",
+          "enum": [
+            "",
+            "Immediately Available",
+            "2 Weeks",
+            "30 Days",
+            "1 Calendar Month"
+          ]
+        },
+        "currentSalary": {
+          "type": "number",
+          "description": "Current salary or rate in South African Rand (ZAR)."
+        },
+        "salaryFrequency": {
+          "type": "string",
+          "description": "Salary cadence distinguishing permanent vs contractor.",
+          "enum": [
+            "",
+            "Per Month",
+            "Per Hour"
+          ]
+        },
+        "desiredCompensation": {
+          "type": "string",
+          "description": "Expected salary or rate.",
+          "maxLength": 80
+        },
+        "yearsExperience": {
+          "type": "number",
+          "description": "Total years of professional experience."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Executive summary extracted from CV or authored by recruiter.",
+          "maxLength": 3000
+        },
+        "speculativePitch": {
+          "type": "string",
+          "description": "AI-written anonymized speculative sales overview stripping identifying details.",
+          "maxLength": 3000
+        },
+        "skills": {
+          "type": "array",
+          "description": "Bounded list of up to 30 technical and domain skills."
+        },
+        "workHistory": {
+          "type": "array",
+          "description": "Bounded list of up to 15 structured work experience entries including industry and AI anonymized summary."
+        },
+        "education": {
+          "type": "array",
+          "description": "Bounded list of up to 10 education entries."
+        },
+        "certifications": {
+          "type": "array",
+          "description": "Bounded list of up to 15 certifications."
+        },
+        "languages": {
+          "type": "array",
+          "description": "Bounded list of up to 10 spoken languages."
+        },
+        "sourceFileName": {
+          "type": "string",
+          "description": "Original uploaded CV filename.",
+          "maxLength": 200
+        },
+        "stage": {
+          "type": "string",
+          "description": "Current ATS pipeline stage.",
+          "enum": [
+            "Sourced",
+            "Screening",
+            "Submitted",
+            "Interviewing",
+            "Offer",
+            "Placed",
+            "Archived"
+          ]
+        },
+        "assignedJobId": {
+          "type": "string",
+          "description": "Optional linked Job document ID, or empty string if unassigned.",
+          "maxLength": 128
+        },
+        "assignedClientName": {
+          "type": "string",
+          "description": "Client name for the assigned job, or empty string.",
+          "maxLength": 120
+        },
+        "recruiterNotes": {
+          "type": "string",
+          "description": "Internal agency screening notes.",
+          "maxLength": 4000
+        },
+        "formattedResumeDoc": {
+          "type": "object",
+          "description": "Uploaded final Formatted Resume PDF metadata."
+        },
+        "candidateSummaryDoc": {
+          "type": "object",
+          "description": "Uploaded final Candidate Summary PDF metadata."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "candidateNumber",
+        "fullName",
+        "currentTitle",
+        "email",
+        "whatsappPhone",
+        "secondPhone",
+        "linkedinUrl",
+        "githubUrl",
+        "portfolioUrl",
+        "suburb",
+        "city",
+        "state",
+        "location",
+        "citizenship",
+        "passportNumber",
+        "idNumber",
+        "dateOfBirth",
+        "noticePeriod",
+        "currentSalary",
+        "salaryFrequency",
+        "desiredCompensation",
+        "yearsExperience",
+        "summary",
+        "speculativePitch",
+        "skills",
+        "workHistory",
+        "education",
+        "certifications",
+        "languages",
+        "sourceFileName",
+        "stage",
+        "assignedJobId",
+        "assignedClientName",
+        "recruiterNotes",
+        "formattedResumeDoc",
+        "candidateSummaryDoc",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Job": {
+      "title": "Job",
+      "description": "Job requisition linked to a company and flagged as either Live Job or Lead.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the recruiter owning this requisition.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Role title.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "jobType": {
+          "type": "string",
+          "description": "Flags whether the job is a Live Job or a Lead.",
+          "enum": [
+            "Live Job",
+            "Lead"
+          ]
+        },
+        "clientId": {
+          "type": "string",
+          "description": "Required linked Client/Company document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientName": {
+          "type": "string",
+          "description": "Display name of the linked company.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "department": {
+          "type": "string",
+          "description": "Department or practice area.",
+          "maxLength": 80
+        },
+        "location": {
+          "type": "string",
+          "description": "Work location or remote policy.",
+          "maxLength": 120
+        },
+        "employmentType": {
+          "type": "string",
+          "description": "Engagement structure.",
+          "enum": [
+            "Full-Time",
+            "Contract",
+            "Retained Search",
+            "Fractional"
+          ]
+        },
+        "compensationRange": {
+          "type": "string",
+          "description": "Target compensation band.",
+          "maxLength": 80
+        },
+        "feePercentage": {
+          "type": "number",
+          "description": "Agency placement fee percentage."
+        },
+        "status": {
+          "type": "string",
+          "description": "Current requisition status.",
+          "enum": [
+            "Open",
+            "Interviewing",
+            "Offer Pending",
+            "Filled",
+            "On Hold",
+            "Archived"
+          ]
+        },
+        "priority": {
+          "type": "string",
+          "description": "Search priority level.",
+          "enum": [
+            "Urgent",
+            "High",
+            "Normal"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "description": "Role brief and search requirements.",
+          "maxLength": 5000
+        },
+        "requiredSkills": {
+          "type": "array",
+          "description": "Bounded list of up to 25 required skills."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "jobType",
+        "clientId",
+        "clientName",
+        "department",
+        "location",
+        "employmentType",
+        "compensationRange",
+        "feePercentage",
+        "status",
+        "priority",
+        "description",
+        "requiredSkills",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Client": {
+      "title": "Client",
+      "description": "Customer or potential customer (lead) managed in the Expertism CRM.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the recruiter managing this account.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyName": {
+          "type": "string",
+          "description": "Company or organization name.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "relationshipType": {
+          "type": "string",
+          "description": "Distinguishes prospective leads from active customers.",
+          "enum": [
+            "Lead",
+            "Customer"
+          ]
+        },
+        "pipelineStage": {
+          "type": "string",
+          "description": "CRM commercial stage.",
+          "enum": [
+            "New Lead",
+            "Discovery",
+            "Proposal Sent",
+            "Negotiation",
+            "Active Client",
+            "Retained",
+            "Inactive"
+          ]
+        },
+        "industry": {
+          "type": "string",
+          "description": "Industry vertical.",
+          "maxLength": 100
+        },
+        "website": {
+          "type": "string",
+          "description": "Company website URL.",
+          "maxLength": 250
+        },
+        "location": {
+          "type": "string",
+          "description": "Headquarters or primary hiring region.",
+          "maxLength": 120
+        },
+        "primaryContactName": {
+          "type": "string",
+          "description": "Primary decision-maker name.",
+          "maxLength": 120
+        },
+        "primaryContactTitle": {
+          "type": "string",
+          "description": "Primary contact job title.",
+          "maxLength": 120
+        },
+        "primaryContactEmail": {
+          "type": "string",
+          "description": "Primary contact email.",
+          "maxLength": 160
+        },
+        "primaryContactPhone": {
+          "type": "string",
+          "description": "Primary contact phone.",
+          "maxLength": 40
+        },
+        "estimatedDealValue": {
+          "type": "number",
+          "description": "Estimated annual fee or deal value in ZAR."
+        },
+        "feeTerms": {
+          "type": "string",
+          "description": "Agreed or proposed fee structure.",
+          "maxLength": 120
+        },
+        "nextFollowUp": {
+          "type": "string",
+          "description": "ISO date string for next scheduled follow-up.",
+          "maxLength": 40
+        },
+        "notes": {
+          "type": "string",
+          "description": "Commercial and account notes.",
+          "maxLength": 4000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "companyName",
+        "relationshipType",
+        "pipelineStage",
+        "industry",
+        "website",
+        "location",
+        "primaryContactName",
+        "primaryContactTitle",
+        "primaryContactEmail",
+        "primaryContactPhone",
+        "estimatedDealValue",
+        "feeTerms",
+        "nextFollowUp",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Submission": {
+      "title": "Submission",
+      "description": "Record of submitting a candidate to a Live Job or Lead with email template and attached PDF document.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "jobId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "jobTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "jobType": {
+          "type": "string",
+          "enum": ["Live Job", "Lead"]
+        },
+        "clientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "candidateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "candidateName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "candidateNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "recipientEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "emailTemplateId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "emailSubject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "emailBody": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 6000
+        },
+        "attachedDocType": {
+          "type": "string",
+          "enum": ["formatted_resume", "candidate_summary"]
+        },
+        "attachedDocName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "attachedDocUrl": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Submitted",
+            "Shortlisted",
+            "Interviewing",
+            "Offer",
+            "Placed",
+            "Rejected",
+            "Withdrawn"
+          ]
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "jobId",
+        "jobTitle",
+        "jobType",
+        "clientId",
+        "clientName",
+        "candidateId",
+        "candidateName",
+        "candidateNumber",
+        "recipientEmail",
+        "emailTemplateId",
+        "emailSubject",
+        "emailBody",
+        "attachedDocType",
+        "attachedDocName",
+        "attachedDocUrl",
+        "status",
+        "submittedAt",
+        "updatedAt"
+      ]
+    },
+    "EmailTemplate": {
+      "title": "EmailTemplate",
+      "description": "Manageable predetermined email template tied to Live Job or Lead submissions.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "targetJobType": {
+          "type": "string",
+          "enum": ["Live Job", "Lead"]
+        },
+        "isDefault": {
+          "type": "boolean"
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 6000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "targetJobType",
+        "isDefault",
+        "subject",
+        "body",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Activity": {
+      "title": "Activity",
+      "description": "Audit and relationship timeline event across candidates, clients, and jobs.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the recruiter who logged the activity.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "entityType": {
+          "type": "string",
+          "description": "Target record category.",
+          "enum": [
+            "Candidate",
+            "Client",
+            "Job",
+            "Submission"
+          ]
+        },
+        "entityId": {
+          "type": "string",
+          "description": "Document ID of the target record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "entityName": {
+          "type": "string",
+          "description": "Display name of the target record.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "actionType": {
+          "type": "string",
+          "description": "Type of recruitment or CRM activity.",
+          "enum": [
+            "CV Parsed",
+            "Stage Updated",
+            "Note Logged",
+            "Client Call",
+            "Lead Converted",
+            "Resume Generated",
+            "Job Created",
+            "Document Uploaded",
+            "Word Doc Exported",
+            "Candidate Submitted"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "description": "Concise human-readable description of the event.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "entityType",
+        "entityId",
+        "entityName",
+        "actionType",
+        "summary",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/Candidate" },
+      "description": "Candidate profiles parsed from CVs or added manually."
+    },
+    "/jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/Job" },
+      "description": "Job requisitions linked to companies and flagged as Live Job or Lead."
+    },
+    "/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/Client" },
+      "description": "Active customers and prospective client leads."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/Submission" },
+      "description": "Candidate submission history linking candidates, jobs, email templates, and attached documents."
+    },
+    "/emailTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/EmailTemplate" },
+      "description": "Customizable predetermined email templates for Live Job and Lead submissions."
+    },
+    "/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/Activity" },
+      "description": "Chronological CRM and ATS activity logs."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Expertism",
+  "description": "Unified ATS and Recruitment CRM for Expertism with AI-powered CV parsing, candidate tracking, formatted resume generation, and client & lead management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
