@@ -1,9 +1,12 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Download,
   ExternalLink,
   FileText,
   Loader2,
+  Paperclip,
   Plus,
+  Send,
   Sparkles,
   Trash2,
   Upload,
@@ -12,20 +15,29 @@ import {
 import { auth } from '../firebase';
 import { parseApiJsonResponse } from '../utils/http';
 import {
+  evaluateCandidateQualification,
+  SUBMISSION_LOCK_TOOLTIP,
+  type QualificationStepKey,
+} from '../utils/candidateQualification';
+import {
   createCandidateRecord,
   deleteCandidateRecord,
   generateCandidateNumber,
+  updateCandidateAttachmentsAndFlags,
   updateCandidateDocumentSlot,
   updateCandidateRecord,
   updateSubmissionStatus,
   type CandidateInput,
 } from '../services/firestoreService';
 import {
+  CANDIDATE_ATTACHMENT_LABELS,
   CANDIDATE_STAGES,
   EMPTY_DOC_REF,
   NOTICE_PERIOD_OPTIONS,
   SUBMISSION_STATUSES,
   type Candidate,
+  type CandidateAttachment,
+  type CandidateAttachmentLabel,
   type CandidateDocRef,
   type CandidateDocumentSlot,
   type CandidateStage,
@@ -37,6 +49,7 @@ import {
   type SubmissionStatus,
   type WorkHistoryEntry,
 } from '../types';
+import { QualificationChecklistBanner } from './QualificationChecklistBanner';
 
 interface CandidateDrawerProps {
   ownerId: string;
@@ -45,6 +58,7 @@ interface CandidateDrawerProps {
   submissions: Submission[];
   onClose: () => void;
   onOpenResumeStudio?: (candidateId: string, docType?: CandidateDocumentSlot) => void;
+  onSubmitToClient?: (candidate: Candidate) => void;
 }
 
 type DrawerTab = 'profile' | 'experience' | 'documents' | 'submissions';
@@ -74,6 +88,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   submissions,
   onClose,
   onOpenResumeStudio,
+  onSubmitToClient,
 }) => {
   const [activeTab, setActiveTab] = useState<DrawerTab>('profile');
 
@@ -116,6 +131,11 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           recruiterNotes: candidate.recruiterNotes,
           formattedResumeDoc: candidate.formattedResumeDoc || { ...EMPTY_DOC_REF },
           candidateSummaryDoc: candidate.candidateSummaryDoc || { ...EMPTY_DOC_REF },
+          candidateType: candidate.candidateType || 'Unqualified',
+          cvParsed: Boolean(candidate.cvParsed || candidate.sourceFileName),
+          formattedResumeGenerated: Boolean(candidate.formattedResumeGenerated),
+          candidateSummaryGenerated: Boolean(candidate.candidateSummaryGenerated),
+          attachments: Array.isArray(candidate.attachments) ? candidate.attachments : [],
         }
       : {
           candidateNumber: generateCandidateNumber(),
@@ -154,6 +174,11 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           recruiterNotes: '',
           formattedResumeDoc: { ...EMPTY_DOC_REF },
           candidateSummaryDoc: { ...EMPTY_DOC_REF },
+          candidateType: 'Unqualified',
+          cvParsed: false,
+          formattedResumeGenerated: false,
+          candidateSummaryGenerated: false,
+          attachments: [],
         }
   );
 
@@ -163,10 +188,49 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   const [saving, setSaving] = useState(false);
   const [uploadingSlot, setUploadingSlot] = useState<CandidateDocumentSlot | null>(null);
   const [viewingSlot, setViewingSlot] = useState<CandidateDocumentSlot | null>(null);
+  const [selectedAttachmentLabel, setSelectedAttachmentLabel] =
+    useState<CandidateAttachmentLabel>('Original CV');
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const [downloadingAttachmentId, setDownloadingAttachmentId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const resumeFileRef = useRef<HTMLInputElement | null>(null);
   const summaryFileRef = useRef<HTMLInputElement | null>(null);
+  const attachmentFileRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!candidate) return;
+    setForm((prev) => ({
+      ...prev,
+      attachments: Array.isArray(candidate.attachments) ? candidate.attachments : [],
+      formattedResumeDoc: candidate.formattedResumeDoc || { ...EMPTY_DOC_REF },
+      candidateSummaryDoc: candidate.candidateSummaryDoc || { ...EMPTY_DOC_REF },
+      cvParsed: Boolean(candidate.cvParsed || candidate.sourceFileName),
+      formattedResumeGenerated: Boolean(candidate.formattedResumeGenerated),
+      candidateSummaryGenerated: Boolean(candidate.candidateSummaryGenerated),
+      candidateType: candidate.candidateType,
+    }));
+  }, [
+    candidate?.id,
+    candidate?.attachments,
+    candidate?.formattedResumeDoc,
+    candidate?.candidateSummaryDoc,
+    candidate?.cvParsed,
+    candidate?.formattedResumeGenerated,
+    candidate?.candidateSummaryGenerated,
+    candidate?.candidateType,
+  ]);
+
+  const liveSkills = skillsInput.split(',').map((s) => s.trim()).filter(Boolean);
+  const liveCerts = certsInput.split(',').map((s) => s.trim()).filter(Boolean);
+  const liveLangs = langsInput.split(',').map((s) => s.trim()).filter(Boolean);
+  const liveCandidateInput: CandidateInput = {
+    ...form,
+    skills: liveSkills,
+    certifications: liveCerts,
+    languages: liveLangs,
+  };
+  const liveQualification = evaluateCandidateQualification(liveCandidateInput);
 
   const candidateSubmissions = candidate
     ? submissions.filter((s) => s.candidateId === candidate.id)
@@ -220,12 +284,22 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     setForm({ ...form, education: form.education.filter((_, idx) => idx !== index) });
   };
 
+  const buildMergedCandidate = (): Candidate | null => {
+    if (!candidate) return null;
+    return {
+      ...candidate,
+      ...liveCandidateInput,
+      candidateType: liveQualification.candidateType,
+    };
+  };
+
   const handleUploadPdfSlot = async (
     slot: CandidateDocumentSlot,
     file?: File | null,
     autoGenerate = false
   ) => {
-    if (!candidate) return;
+    const mergedCand = buildMergedCandidate();
+    if (!candidate || !mergedCand) return;
     setUploadingSlot(slot);
     setError(null);
     try {
@@ -241,10 +315,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           },
           body: JSON.stringify({
             autoGenerate: true,
-            candidate: {
-              ...form,
-              skills: skillsInput.split(',').map((s) => s.trim()).filter(Boolean),
-            },
+            candidate: liveCandidateInput,
           }),
         });
       } else if (file) {
@@ -274,17 +345,29 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         uploadedAt: data.uploadedAt,
       };
 
-      await updateCandidateDocumentSlot({
-        ownerId,
-        candidateId: candidate.id,
-        candidateName: form.fullName || candidate.fullName,
-        slot,
-        docRef,
-      });
+      const { candidateType: nextType, attachments: nextAtts } =
+        await updateCandidateDocumentSlot({
+          ownerId,
+          candidate: mergedCand,
+          slot,
+          docRef,
+          systemGenerated: autoGenerate,
+        });
 
       setForm((prev) => ({
         ...prev,
         [slot === 'formatted_resume' ? 'formattedResumeDoc' : 'candidateSummaryDoc']: docRef,
+        [slot === 'formatted_resume'
+          ? 'formattedResumeGenerated'
+          : 'candidateSummaryGenerated']: autoGenerate
+          ? true
+          : prev[
+              slot === 'formatted_resume'
+                ? 'formattedResumeGenerated'
+                : 'candidateSummaryGenerated'
+            ],
+        attachments: nextAtts,
+        candidateType: nextType,
       }));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to upload PDF.');
@@ -320,7 +403,8 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   };
 
   const handleDeletePdfSlot = async (slot: CandidateDocumentSlot) => {
-    if (!candidate) return;
+    const mergedCand = buildMergedCandidate();
+    if (!candidate || !mergedCand) return;
     setUploadingSlot(slot);
     setError(null);
     try {
@@ -329,24 +413,196 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         method: 'DELETE',
         headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
       });
-      await updateCandidateDocumentSlot({
-        ownerId,
-        candidateId: candidate.id,
-        candidateName: form.fullName || candidate.fullName,
-        slot,
-        docRef: { ...EMPTY_DOC_REF },
-      });
+      const { candidateType: nextType, attachments: nextAtts } =
+        await updateCandidateDocumentSlot({
+          ownerId,
+          candidate: mergedCand,
+          slot,
+          docRef: { ...EMPTY_DOC_REF },
+        });
       setForm((prev) => ({
         ...prev,
         [slot === 'formatted_resume' ? 'formattedResumeDoc' : 'candidateSummaryDoc']: {
           ...EMPTY_DOC_REF,
         },
+        [slot === 'formatted_resume'
+          ? 'formattedResumeGenerated'
+          : 'candidateSummaryGenerated']: false,
+        attachments: nextAtts,
+        candidateType: nextType,
       }));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to clear PDF.');
     } finally {
       setUploadingSlot(null);
     }
+  };
+
+  const handleUploadLabeledAttachment = async (
+    label: CandidateAttachmentLabel,
+    file: File
+  ) => {
+    const mergedCand = buildMergedCandidate();
+    if (!candidate || !mergedCand) return;
+    setUploadingAttachment(true);
+    setError(null);
+    try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('label', label);
+
+      const res = await fetch(`/api/candidates/${candidate.id}/attachments`, {
+        method: 'POST',
+        headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+        body: fd,
+      });
+      const uploaded = await parseApiJsonResponse<CandidateAttachment & { error?: string }>(
+        res,
+        'Failed to upload attachment'
+      );
+      if (uploaded.error) throw new Error(uploaded.error);
+
+      const nextAttachments = [...(form.attachments || []), uploaded].slice(0, 20);
+      const nextCvParsed = label === 'Original CV' ? true : form.cvParsed;
+      const nextSourceFileName =
+        label === 'Original CV' && !form.sourceFileName ? uploaded.fileName : form.sourceFileName;
+
+      const nextType = await updateCandidateAttachmentsAndFlags({
+        ownerId,
+        candidate: mergedCand,
+        attachments: nextAttachments,
+        cvParsed: nextCvParsed,
+        sourceFileName: nextSourceFileName,
+        activitySummary: `Uploaded "${uploaded.fileName}" labeled "${label}" for ${mergedCand.fullName}`,
+      });
+
+      setForm((prev) => ({
+        ...prev,
+        attachments: nextAttachments,
+        cvParsed: nextCvParsed,
+        sourceFileName: nextSourceFileName,
+        candidateType: nextType,
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to upload attachment.');
+    } finally {
+      setUploadingAttachment(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (att: CandidateAttachment) => {
+    if (!att.url) return;
+    setDownloadingAttachmentId(att.id);
+    setError(null);
+    try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+      const res = await fetch(att.url, {
+        headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+      });
+      if (!res.ok) {
+        await parseApiJsonResponse<unknown>(res, 'Unable to download attachment');
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = att.fileName || 'attachment';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to download attachment.');
+    } finally {
+      setDownloadingAttachmentId(null);
+    }
+  };
+
+  const handleDeleteAttachment = async (att: CandidateAttachment) => {
+    const mergedCand = buildMergedCandidate();
+    if (!candidate || !mergedCand) return;
+    setUploadingAttachment(true);
+    setError(null);
+    try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+      if (att.url?.startsWith('/api/candidates/')) {
+        await fetch(att.url, {
+          method: 'DELETE',
+          headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+        });
+      }
+      const nextAttachments = (form.attachments || []).filter((item) => item.id !== att.id);
+      const stillHasFormatted = nextAttachments.some((item) => item.label === 'Formatted CV');
+      const stillHasSummary = nextAttachments.some((item) => item.label === 'Candidate Summary');
+
+      const nextFormattedGenerated =
+        att.label === 'Formatted CV' && !stillHasFormatted
+          ? false
+          : form.formattedResumeGenerated;
+      const nextSummaryGenerated =
+        att.label === 'Candidate Summary' && !stillHasSummary
+          ? false
+          : form.candidateSummaryGenerated;
+      const nextFormattedDoc =
+        att.label === 'Formatted CV' && !stillHasFormatted
+          ? { ...EMPTY_DOC_REF }
+          : form.formattedResumeDoc;
+      const nextSummaryDoc =
+        att.label === 'Candidate Summary' && !stillHasSummary
+          ? { ...EMPTY_DOC_REF }
+          : form.candidateSummaryDoc;
+
+      const nextType = await updateCandidateAttachmentsAndFlags({
+        ownerId,
+        candidate: mergedCand,
+        attachments: nextAttachments,
+        formattedResumeGenerated: nextFormattedGenerated,
+        candidateSummaryGenerated: nextSummaryGenerated,
+        formattedResumeDoc: nextFormattedDoc,
+        candidateSummaryDoc: nextSummaryDoc,
+        activitySummary: `Removed "${att.fileName}" (${att.label}) from ${mergedCand.fullName}`,
+      });
+
+      setForm((prev) => ({
+        ...prev,
+        attachments: nextAttachments,
+        formattedResumeGenerated: nextFormattedGenerated,
+        candidateSummaryGenerated: nextSummaryGenerated,
+        formattedResumeDoc: nextFormattedDoc,
+        candidateSummaryDoc: nextSummaryDoc,
+        candidateType: nextType,
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove attachment.');
+    } finally {
+      setUploadingAttachment(false);
+    }
+  };
+
+  const handleSubmitToClientClick = async () => {
+    const merged = buildMergedCandidate();
+    if (!candidate || !merged || !liveQualification.allQualified || !onSubmitToClient) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const committedType = await updateCandidateRecord(ownerId, candidate.id, liveCandidateInput);
+      onSubmitToClient({ ...merged, candidateType: committedType });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to prepare submission.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleChecklistStepClick = (step: QualificationStepKey) => {
+    if (step === 'qna') {
+      setActiveTab('profile');
+      return;
+    }
+    if (step === 'original_cv') setSelectedAttachmentLabel('Original CV');
+    if (step === 'id_doc') setSelectedAttachmentLabel('ID');
+    if (step === 'formatted_resume') setSelectedAttachmentLabel('Formatted CV');
+    if (step === 'candidate_summary') setSelectedAttachmentLabel('Candidate Summary');
+    setActiveTab('documents');
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -360,9 +616,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     try {
       const payload: CandidateInput = {
         ...form,
-        skills: skillsInput.split(',').map((s) => s.trim()).filter(Boolean),
-        certifications: certsInput.split(',').map((s) => s.trim()).filter(Boolean),
-        languages: langsInput.split(',').map((s) => s.trim()).filter(Boolean),
+        skills: liveSkills,
+        certifications: liveCerts,
+        languages: liveLangs,
       };
       if (candidate) {
         await updateCandidateRecord(ownerId, candidate.id, payload);
@@ -392,9 +648,11 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   const tabs: { id: DrawerTab; label: string }[] = [
     { id: 'profile', label: 'Profile & Compliance' },
     { id: 'experience', label: 'Experience & AI Redaction' },
-    { id: 'documents', label: 'PDF Documents (2)' },
+    { id: 'documents', label: `Documents & Attachments (${form.attachments?.length || 0})` },
     { id: 'submissions', label: `Submissions (${candidateSubmissions.length})` },
   ];
+
+  const isSubmissionUnlocked = Boolean(candidate && liveQualification.allQualified);
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex justify-end">
@@ -402,14 +660,21 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         onSubmit={handleSave}
         className="w-full max-w-3xl bg-white h-full border-l border-slate-200 flex flex-col overflow-hidden"
       >
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 gap-3">
           <div className="min-w-0">
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 flex-wrap">
               <h2 className="text-lg font-semibold text-slate-900 truncate">
                 {candidate ? candidate.fullName : 'Add Candidate Profile'}
               </h2>
               <span className="text-xs font-mono-tabular text-blue-700 font-medium">
                 {form.candidateNumber}
+              </span>
+              <span
+                className={`text-xs font-semibold ${
+                  liveQualification.allQualified ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+              >
+                · {liveQualification.candidateType}
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5 truncate">
@@ -421,6 +686,18 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {candidate && onSubmitToClient && (
+              <button
+                type="button"
+                disabled={!isSubmissionUnlocked || saving}
+                title={isSubmissionUnlocked ? 'Submit qualified candidate to a Client or Lead' : SUBMISSION_LOCK_TOOLTIP}
+                onClick={handleSubmitToClientClick}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Submit to Client/Lead
+              </button>
+            )}
             {candidate && onOpenResumeStudio && (
               <button
                 type="button"
@@ -441,6 +718,12 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Horizontal 5-Item Qualification Checklist Banner */}
+        <QualificationChecklistBanner
+          candidate={liveCandidateInput}
+          onStepClick={handleChecklistStepClick}
+        />
 
         {/* Drawer Tabs */}
         <div className="px-6 pt-2 border-b border-slate-200 flex items-center gap-1 overflow-x-auto bg-slate-50/70">
@@ -991,17 +1274,132 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             </div>
           )}
 
-          {/* TAB 3: DEDICATED PDF DOCUMENT SLOTS */}
+          {/* TAB 3: LABELED ATTACHMENTS & GENERATED DOCUMENTS */}
           {activeTab === 'documents' && (
             <div className="space-y-5">
               {!candidate ? (
                 <div className="p-6 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
-                  Save this candidate first, then you can upload finalized PDF versions of their Formatted Resume and Candidate Summary.
+                  Save this candidate first, then you can upload labeled attachments (Original CV, ID, Passport, Formatted CV, Candidate Summary) and generate documents.
                 </div>
               ) : (
                 <>
+                  {/* Labeled Qualification Attachments Manager */}
+                  <div className="border border-slate-200 rounded-xl p-4 bg-white space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Paperclip className="w-4 h-4 text-blue-700" />
+                          Candidate Attachments
+                        </h4>
+                        <p className="text-xs text-slate-500">
+                          Upload and label files ("Original CV", "ID", "Passport", "Formatted CV", "Candidate Summary") to fulfill qualification checklist items.
+                        </p>
+                      </div>
+                    </div>
+
+                    <input
+                      ref={attachmentFileRef}
+                      type="file"
+                      accept=".pdf,.docx,.doc,.txt,.md,.rtf,.png,.jpg,.jpeg,.webp"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) {
+                          handleUploadLabeledAttachment(selectedAttachmentLabel, file);
+                        }
+                        e.target.value = '';
+                      }}
+                    />
+
+                    <div className="flex flex-wrap items-center gap-2 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                      <select
+                        aria-label="Attachment label"
+                        value={selectedAttachmentLabel}
+                        onChange={(e) =>
+                          setSelectedAttachmentLabel(e.target.value as CandidateAttachmentLabel)
+                        }
+                        className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-lg"
+                      >
+                        {CANDIDATE_ATTACHMENT_LABELS.map((lbl) => (
+                          <option key={lbl} value={lbl}>
+                            Label: {lbl}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={uploadingAttachment}
+                        onClick={() => attachmentFileRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {uploadingAttachment ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Upload className="w-3.5 h-3.5" />
+                        )}
+                        Upload "{selectedAttachmentLabel}" File
+                      </button>
+                      <span className="text-[11px] text-slate-500 ml-auto">
+                        PDF, DOCX, TXT, or Image (max 12 MB)
+                      </span>
+                    </div>
+
+                    {(form.attachments || []).length === 0 ? (
+                      <p className="text-xs text-slate-500 py-2">
+                        No attachments uploaded yet. Upload Original CV and ID/Passport, then generate Formatted Resume &amp; Candidate Summary below or in Document Studio.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+                        {(form.attachments || []).map((att) => (
+                          <div
+                            key={att.id}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 bg-white text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-semibold text-blue-700 whitespace-nowrap">
+                                  {att.label}
+                                </span>
+                                <span className="text-slate-300" aria-hidden="true">·</span>
+                                <span className="font-medium text-slate-900 truncate max-w-[260px]">
+                                  {att.fileName}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-500 font-mono-tabular">
+                                {(att.sizeBytes / 1024).toFixed(1)} KB ·{' '}
+                                {att.uploadedAt ? att.uploadedAt.slice(0, 10) : ''}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {att.url && (
+                                <button
+                                  type="button"
+                                  disabled={downloadingAttachmentId === att.id}
+                                  onClick={() => handleDownloadAttachment(att)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  {downloadingAttachmentId === att.id ? 'Loading...' : 'Download'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={uploadingAttachment}
+                                onClick={() => handleDeleteAttachment(att)}
+                                aria-label={`Delete attachment ${att.fileName}`}
+                                className="p-1.5 text-slate-400 hover:text-red-600"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Generate and download customizable Word documents in Document Studio, then upload the finalized PDF versions here. Live Jobs attach the <strong>Formatted Resume</strong>; Leads attach the anonymized <strong>Candidate Summary</strong>.
+                    Generate Formatted Resume and Candidate Summary documents directly from the database record or in Document Studio. Live Jobs attach the <strong>Formatted Resume</strong>; Leads attach the anonymized <strong>Candidate Summary</strong>.
                   </p>
 
                   {(

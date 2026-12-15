@@ -5,15 +5,22 @@ import {
   FileText,
   Search,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Square,
   Users,
   X,
 } from 'lucide-react';
 import { updateSubmissionStatus } from '../services/firestoreService';
 import {
+  evaluateCandidateQualification,
+  SUBMISSION_LOCK_TOOLTIP,
+} from '../utils/candidateQualification';
+import {
   SUBMISSION_STATUSES,
   type Candidate,
   type Client,
+  type Contact,
   type EmailTemplate,
   type Job,
   type Submission,
@@ -25,6 +32,7 @@ interface JobWorkspaceDrawerProps {
   ownerId: string;
   job: Job;
   client: Client | null;
+  contacts: Contact[];
   candidates: Candidate[];
   submissions: Submission[];
   emailTemplates: EmailTemplate[];
@@ -55,6 +63,7 @@ export const JobWorkspaceDrawer: React.FC<JobWorkspaceDrawerProps> = ({
   ownerId,
   job,
   client,
+  contacts,
   candidates,
   submissions,
   emailTemplates,
@@ -102,11 +111,15 @@ export const JobWorkspaceDrawer: React.FC<JobWorkspaceDrawerProps> = ({
         const hasRequiredDoc = isLead
           ? Boolean(cand.candidateSummaryDoc?.fileName)
           : Boolean(cand.formattedResumeDoc?.fileName);
+        const qual = evaluateCandidateQualification(cand);
+        const isQualified = cand.candidateType === 'Qualified' && qual.allQualified;
         return {
           candidate: cand,
           matchedSkills,
           hasRequiredDoc,
           alreadySubmitted: submittedCandidateIds.has(cand.id),
+          qual,
+          isQualified,
         };
       })
       .filter((entry) => {
@@ -152,12 +165,15 @@ export const JobWorkspaceDrawer: React.FC<JobWorkspaceDrawerProps> = ({
 
   const selectAllMatched = () => {
     const ids = matchedCandidates
-      .filter((m) => m.matchedSkills.length > 0 || requiredSkillsLower.length === 0)
+      .filter((m) => m.isQualified && (m.matchedSkills.length > 0 || requiredSkillsLower.length === 0))
       .map((m) => m.candidate.id);
     setSelectedIds(ids);
   };
 
   const selectedCandidateObjects = candidates.filter((c) => selectedIds.includes(c.id));
+  const hasUnqualifiedSelected = selectedCandidateObjects.some(
+    (c) => c.candidateType !== 'Qualified' || !evaluateCandidateQualification(c).allQualified
+  );
 
   return (
     <>
@@ -237,8 +253,18 @@ export const JobWorkspaceDrawer: React.FC<JobWorkspaceDrawerProps> = ({
             {activeTab === 'matches' && selectedCandidateObjects.length > 0 && (
               <button
                 type="button"
-                onClick={() => setSubmittingCandidates(selectedCandidateObjects)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 mb-1 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap"
+                disabled={hasUnqualifiedSelected}
+                title={
+                  hasUnqualifiedSelected
+                    ? SUBMISSION_LOCK_TOOLTIP
+                    : 'Submit shortlisted qualified candidates to client or lead'
+                }
+                onClick={() => {
+                  if (!hasUnqualifiedSelected) {
+                    setSubmittingCandidates(selectedCandidateObjects);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 mb-1 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 <Send className="w-3.5 h-3.5" />
                 Submit Shortlisted ({selectedCandidateObjects.length})
@@ -322,7 +348,7 @@ export const JobWorkspaceDrawer: React.FC<JobWorkspaceDrawerProps> = ({
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-xs">
                         {matchedCandidates.map(
-                          ({ candidate, matchedSkills, hasRequiredDoc, alreadySubmitted }) => {
+                          ({ candidate, matchedSkills, hasRequiredDoc, alreadySubmitted, qual, isQualified }) => {
                             const checked = selectedIds.includes(candidate.id);
                             return (
                               <tr
@@ -332,14 +358,20 @@ export const JobWorkspaceDrawer: React.FC<JobWorkspaceDrawerProps> = ({
                                 <td className="py-3 px-3">
                                   <button
                                     type="button"
-                                    onClick={() => toggleSelect(candidate.id)}
+                                    disabled={!isQualified}
+                                    onClick={() => isQualified && toggleSelect(candidate.id)}
+                                    title={isQualified ? `Select ${candidate.fullName}` : SUBMISSION_LOCK_TOOLTIP}
                                     aria-label={`Select ${candidate.fullName}`}
-                                    className="text-slate-600 hover:text-blue-700"
+                                    className={
+                                      isQualified
+                                        ? 'text-slate-600 hover:text-blue-700'
+                                        : 'text-slate-300 cursor-not-allowed'
+                                    }
                                   >
                                     {checked ? (
                                       <CheckSquare className="w-4 h-4 text-blue-700" />
                                     ) : (
-                                      <Square className="w-4 h-4 text-slate-400" />
+                                      <Square className={`w-4 h-4 ${isQualified ? 'text-slate-400' : 'text-slate-300'}`} />
                                     )}
                                   </button>
                                 </td>
@@ -358,6 +390,21 @@ export const JobWorkspaceDrawer: React.FC<JobWorkspaceDrawerProps> = ({
                                     <div className="text-slate-500">
                                       {candidate.currentTitle || 'Candidate'} ·{' '}
                                       {candidate.location || 'Location N/A'}
+                                    </div>
+                                    <div
+                                      className={`inline-flex items-center gap-1 mt-0.5 text-[11px] font-medium ${
+                                        isQualified ? 'text-emerald-700' : 'text-amber-700'
+                                      }`}
+                                      title={qual.missingSummaryText}
+                                    >
+                                      {isQualified ? (
+                                        <ShieldCheck className="w-3 h-3 text-emerald-600 shrink-0" />
+                                      ) : (
+                                        <ShieldAlert className="w-3 h-3 text-amber-600 shrink-0" />
+                                      )}
+                                      <span>
+                                        {qual.candidateType} ({qual.completedCount}/{qual.totalCount})
+                                      </span>
                                     </div>
                                   </button>
                                 </td>
@@ -394,11 +441,17 @@ export const JobWorkspaceDrawer: React.FC<JobWorkspaceDrawerProps> = ({
                                 <td className="py-3 px-3 text-right">
                                   <button
                                     type="button"
-                                    onClick={() => setSubmittingCandidates([candidate])}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded whitespace-nowrap"
+                                    disabled={!isQualified}
+                                    title={
+                                      isQualified
+                                        ? 'Submit qualified candidate to client or lead'
+                                        : SUBMISSION_LOCK_TOOLTIP
+                                    }
+                                    onClick={() => isQualified && setSubmittingCandidates([candidate])}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed whitespace-nowrap"
                                   >
                                     <Send className="w-3 h-3" />
-                                    Submit
+                                    Submit to Client/Lead
                                   </button>
                                 </td>
                               </tr>
@@ -529,6 +582,7 @@ export const JobWorkspaceDrawer: React.FC<JobWorkspaceDrawerProps> = ({
           ownerId={ownerId}
           job={job}
           client={client}
+          contacts={contacts}
           candidates={submittingCandidates}
           emailTemplates={emailTemplates}
           onClose={() => setSubmittingCandidates(null)}

@@ -313,6 +313,53 @@ function toFirestoreFields(obj: Record<string, unknown>): Record<string, Firesto
   return fields;
 }
 
+const VALID_ATTACHMENT_LABELS = [
+  'Original CV',
+  'ID',
+  'Passport',
+  'Formatted CV',
+  'Candidate Summary',
+] as const;
+
+interface StoredAttachmentMeta {
+  id: string;
+  label: (typeof VALID_ATTACHMENT_LABELS)[number];
+  fileName: string;
+  url: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAt: string;
+}
+
+function saveCandidateAttachmentFile(params: {
+  uid: string;
+  candidateId: string;
+  label: (typeof VALID_ATTACHMENT_LABELS)[number];
+  fileName: string;
+  mimeType: string;
+  buffer: Buffer;
+}): StoredAttachmentMeta {
+  const attId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const dirPath = path.join(UPLOADS_ROOT, params.uid, params.candidateId);
+  fs.mkdirSync(dirPath, { recursive: true });
+  const binPath = path.join(dirPath, `${attId}.bin`);
+  const metaPath = path.join(dirPath, `${attId}.meta.json`);
+
+  const meta: StoredAttachmentMeta = {
+    id: attId,
+    label: params.label,
+    fileName: clampString(params.fileName, 200) || 'attachment',
+    url: `/api/candidates/${params.candidateId}/attachments/${attId}`,
+    mimeType: clampString(params.mimeType, 120) || 'application/octet-stream',
+    sizeBytes: params.buffer.length,
+    uploadedAt: new Date().toISOString(),
+  };
+
+  fs.writeFileSync(binPath, params.buffer);
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+  return meta;
+}
+
 async function commitCandidateToFirestore(params: {
   idToken: string;
   ownerId: string;
@@ -322,7 +369,12 @@ async function commitCandidateToFirestore(params: {
   assignedJobId: string;
   assignedClientName: string;
   recruiterNotes: string;
-}): Promise<{ candidateId: string }> {
+  uploadedFile?: {
+    originalname: string;
+    mimetype: string;
+    buffer: Buffer;
+  };
+}): Promise<{ candidateId: string; attachments: StoredAttachmentMeta[] }> {
   const projectId = firebaseConfig.projectId;
   const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
   if (!projectId) {
@@ -334,6 +386,19 @@ async function commitCandidateToFirestore(params: {
   const docBase = `projects/${projectId}/databases/${databaseId}/documents`;
 
   const emptyDocRef = { fileName: '', url: '', sizeBytes: 0, uploadedAt: '' };
+  const attachments: StoredAttachmentMeta[] = [];
+
+  if (params.uploadedFile && isSafeSegment(params.ownerId) && isSafeSegment(candidateId)) {
+    const savedAtt = saveCandidateAttachmentFile({
+      uid: params.ownerId,
+      candidateId,
+      label: 'Original CV',
+      fileName: params.uploadedFile.originalname || params.sourceFileName || 'Original_CV.pdf',
+      mimeType: params.uploadedFile.mimetype || 'application/octet-stream',
+      buffer: params.uploadedFile.buffer,
+    });
+    attachments.push(savedAtt);
+  }
 
   const candidateDocData: Record<string, unknown> = {
     ownerId: params.ownerId,
@@ -373,6 +438,11 @@ async function commitCandidateToFirestore(params: {
     recruiterNotes: clampString(params.recruiterNotes, 4000),
     formattedResumeDoc: emptyDocRef,
     candidateSummaryDoc: emptyDocRef,
+    candidateType: 'Unqualified',
+    cvParsed: true,
+    formattedResumeGenerated: false,
+    candidateSummaryGenerated: false,
+    attachments,
   };
 
   const activityDocData: Record<string, unknown> = {
@@ -425,7 +495,7 @@ async function commitCandidateToFirestore(params: {
     throw new Error(`Firestore commit failed (${commitRes.status}): ${errText}`);
   }
 
-  return { candidateId };
+  return { candidateId, attachments };
 }
 
 const CV_PARSE_SCHEMA = {
@@ -510,9 +580,19 @@ const CV_PARSE_SCHEMA = {
 
 class HttpStatusError extends Error {
   statusCode: number;
-  constructor(statusCode: number, message: string) {
+  upstreamStatusCode?: number;
+  stage?: string;
+  details?: string;
+  constructor(
+    statusCode: number,
+    message: string,
+    options?: { upstreamStatusCode?: number; stage?: string; details?: string }
+  ) {
     super(message);
     this.statusCode = statusCode;
+    this.upstreamStatusCode = options?.upstreamStatusCode;
+    this.stage = options?.stage;
+    this.details = options?.details;
   }
 }
 
@@ -525,17 +605,48 @@ function stripMarkdownJsonFences(raw: string): string {
   return trimmed;
 }
 
+// Nginx intercepts 403, 502, 503, and 504 with HTML pages (/forbidden.html or /warmup.html),
+// so API JSON endpoints must never emit those HTTP status codes directly.
+function toSafeApiHttpStatus(statusCode: number, isTransient: boolean): number {
+  if (statusCode === 403) return 500;
+  if (statusCode === 502 || statusCode === 503 || statusCode === 504) {
+    return isTransient ? 429 : 500;
+  }
+  return statusCode >= 400 && statusCode < 600 ? statusCode : 500;
+}
+
 function extractReadableGeminiError(err: unknown): {
   statusCode: number;
+  upstreamStatusCode: number;
   message: string;
+  details: string;
   isTransient: boolean;
 } {
-  const rawMessage = err instanceof Error ? err.message : String(err || 'Upstream AI service error.');
-  let parsedCode = 500;
+  const errObj = (err && typeof err === 'object' ? err : {}) as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof errObj.message === 'string'
+        ? errObj.message
+        : String(err || 'Upstream AI service error.');
+
+  let parsedCode =
+    typeof errObj.status === 'number'
+      ? errObj.status
+      : typeof errObj.statusCode === 'number'
+        ? errObj.statusCode
+        : 500;
   let parsedMsg = rawMessage;
 
   try {
-    const maybeObj = JSON.parse(rawMessage) as { error?: { code?: number; message?: string; status?: string } };
+    const maybeObj = JSON.parse(rawMessage) as {
+      error?: { code?: number; message?: string; status?: string };
+    };
     if (maybeObj?.error) {
       if (typeof maybeObj.error.code === 'number') parsedCode = maybeObj.error.code;
       if (typeof maybeObj.error.message === 'string') parsedMsg = maybeObj.error.message;
@@ -553,27 +664,51 @@ function extractReadableGeminiError(err: unknown): {
     lower.includes('resource_exhausted') ||
     lower.includes('rate limit') ||
     lower.includes('timeout') ||
-    lower.includes('econnreset');
+    lower.includes('econnreset') ||
+    lower.includes('fetch failed');
 
-  if (parsedCode === 403 || lower.includes('permission_denied') || lower.includes('api_key_invalid')) {
+  if (
+    parsedCode === 403 ||
+    parsedCode === 401 ||
+    lower.includes('permission_denied') ||
+    lower.includes('api_key_invalid')
+  ) {
     return {
       statusCode: 500,
-      message: 'Gemini API key error. Please check your GEMINI_API_KEY in Settings > Secrets.',
+      upstreamStatusCode: parsedCode,
+      message: `Gemini API authentication failed (upstream ${parsedCode}): Check GEMINI_API_KEY in Settings > Secrets.`,
+      details: parsedMsg,
+      isTransient: false,
+    };
+  }
+
+  if (parsedCode === 404 || lower.includes('not_found')) {
+    return {
+      statusCode: 404,
+      upstreamStatusCode: 404,
+      message: `Gemini model not found or unavailable (404): ${parsedMsg}`,
+      details: parsedMsg,
       isTransient: false,
     };
   }
 
   if (isTransient) {
+    const upstreamCode = parsedCode >= 400 && parsedCode < 600 ? parsedCode : 503;
     return {
-      statusCode: 503,
-      message: 'AI CV parser is temporarily busy due to high demand. Please retry in a few seconds.',
+      statusCode: 429,
+      upstreamStatusCode: upstreamCode,
+      message: `AI CV parser temporarily unavailable (upstream HTTP ${upstreamCode}): ${parsedMsg}`,
+      details: parsedMsg,
       isTransient: true,
     };
   }
 
+  const upstreamStatusCode = parsedCode >= 400 && parsedCode < 600 ? parsedCode : 500;
   return {
-    statusCode: parsedCode >= 400 && parsedCode < 600 ? parsedCode : 500,
-    message: parsedMsg,
+    statusCode: toSafeApiHttpStatus(upstreamStatusCode, false),
+    upstreamStatusCode,
+    message: `AI CV parser error (upstream HTTP ${upstreamStatusCode}): ${parsedMsg}`,
+    details: parsedMsg,
     isTransient: false,
   };
 }
@@ -586,15 +721,20 @@ async function generateJsonWithRetry(params: {
   contents: unknown;
   systemInstruction: string;
   responseSchema: unknown;
+  contextLabel?: string;
 }) {
-  const attempts: Array<{ model: string; thinkingLevel: ThinkingLevel; delayMs: number }> = [
+  const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; delayMs: number }> = [
     { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 0 },
-    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 800 },
-    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, delayMs: 400 },
+    { model: 'gemini-3.1-flash-lite', delayMs: 500 },
+    { model: 'gemini-3.1-flash-lite', delayMs: 1200 },
   ];
 
   let lastError: unknown;
-  for (const attempt of attempts) {
+  const attemptSummaries: string[] = [];
+  let sawQuotaExceeded = false;
+
+  for (let idx = 0; idx < attempts.length; idx += 1) {
+    const attempt = attempts[idx];
     if (attempt.delayMs > 0) {
       await sleep(attempt.delayMs);
     }
@@ -606,20 +746,45 @@ async function generateJsonWithRetry(params: {
           systemInstruction: params.systemInstruction,
           responseMimeType: 'application/json',
           responseSchema: params.responseSchema as never,
-          thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+          ...(attempt.thinkingLevel ? { thinkingConfig: { thinkingLevel: attempt.thinkingLevel } } : {}),
         },
       });
     } catch (err) {
       lastError = err;
       const info = extractReadableGeminiError(err);
+      if (info.upstreamStatusCode === 429 || info.details.toLowerCase().includes('quota')) {
+        sawQuotaExceeded = true;
+      }
+      attemptSummaries.push(`${attempt.model} -> ${info.upstreamStatusCode}: ${info.details}`);
+      console.error('[Gemini Retry]', {
+        context: params.contextLabel || 'generateJson',
+        attempt: idx + 1,
+        model: attempt.model,
+        statusCode: info.statusCode,
+        upstreamStatusCode: info.upstreamStatusCode,
+        isTransient: info.isTransient,
+        message: info.details,
+      });
       if (!info.isTransient) {
-        throw new HttpStatusError(info.statusCode, info.message);
+        throw new HttpStatusError(info.statusCode, info.message, {
+          upstreamStatusCode: info.upstreamStatusCode,
+          stage: 'ai-extraction',
+          details: attemptSummaries.join(' | '),
+        });
       }
     }
   }
 
   const finalInfo = extractReadableGeminiError(lastError);
-  throw new HttpStatusError(finalInfo.statusCode, finalInfo.message);
+  const message = sawQuotaExceeded
+    ? 'Gemini free-tier daily quota was reached (HTTP 429) and the fallback model is currently busy. Select a billing-enabled API key in Settings > Secrets or retry in a moment.'
+    : finalInfo.message;
+
+  throw new HttpStatusError(finalInfo.statusCode, message, {
+    upstreamStatusCode: sawQuotaExceeded ? 429 : finalInfo.upstreamStatusCode,
+    stage: 'ai-extraction',
+    details: attemptSummaries.join(' | '),
+  });
 }
 
 async function extractTextOrPartsFromFile(file: Express.Multer.File) {
@@ -708,32 +873,55 @@ async function startServer() {
     limits: { fileSize: 12 * 1024 * 1024 },
   });
 
+  let viteReady = isProduction;
+
   app.use(express.json({ limit: '6mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'expertism-ats-crm' });
+    res.json({
+      ok: true,
+      service: 'expertism-ats-crm',
+      viteReady,
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      firebaseConfigured: Boolean(firebaseConfig.projectId && firebaseConfig.apiKey),
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // Backend CV Parsing & Auto-Population Endpoint
   app.post('/api/cv/parse', upload.single('file'), async (req, res) => {
+    const reqMode = req.file ? 'file' : 'paste';
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawTextInput = typeof body.textContent === 'string' ? body.textContent.trim() : '';
+    const file = req.file;
+    const fileName = file?.originalname || clampString(body.fileName, 200) || 'pasted-cv.txt';
+
     try {
       if (!process.env.GEMINI_API_KEY) {
+        console.error('[CV Parse Error]', {
+          mode: reqMode,
+          fileName,
+          statusCode: 500,
+          stage: 'config',
+          message: 'GEMINI_API_KEY is not configured on the server.',
+        });
         res.status(500).json({
           error: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.',
+          statusCode: 500,
+          stage: 'config',
         });
         return;
       }
 
-      const body = (req.body || {}) as Record<string, unknown>;
-      const rawTextInput = typeof body.textContent === 'string' ? body.textContent.trim() : '';
-      const file = req.file;
-
       if (!file && !rawTextInput) {
-        res.status(400).json({ error: 'Please upload a CV file (.pdf, .docx, .txt, or image) or paste CV text.' });
+        res.status(400).json({
+          error: 'Please upload a CV file (.pdf, .docx, .txt, or image) or paste CV text.',
+          statusCode: 400,
+          stage: 'validation',
+        });
         return;
       }
 
-      const fileName = file?.originalname || clampString(body.fileName, 200) || 'pasted-cv.txt';
       const fallbackName = path.basename(fileName, path.extname(fileName)).replace(/[_-]+/g, ' ');
 
       const contentParts = file
@@ -741,18 +929,22 @@ async function startServer() {
         : [{ text: `CV DOCUMENT CONTENT (${fileName}):\n\n${rawTextInput}` }];
 
       const response = await generateJsonWithRetry({
-        contents: {
-          parts: [
-            ...contentParts,
-            {
-              text: [
-                'Extract all candidate profile details from this CV into the requested JSON schema.',
-                'Include WhatsApp/mobile number, secondary phone, email, GitHub URL, LinkedIn URL, suburb, city, state/province, citizenship, South African ID number, passport number (if non-SA citizen), date of birth, notice period, and current Rand salary + frequency.',
-                'CRITICAL DISCREET MARKETING REQUIREMENT: Also generate `speculativePitch` (third-person sales overview) and for EVERY `workHistory` entry, populate `industry` and `anonymizedSummary` completely stripping the candidate name, company name, proprietary product names, and personal identifiers so potential clients cannot identify the candidate or employer.',
-              ].join(' '),
-            },
-          ],
-        },
+        contextLabel: `cv-parse:${reqMode}:${fileName}`,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              ...contentParts,
+              {
+                text: [
+                  'Extract all candidate profile details from this CV into the requested JSON schema.',
+                  'Include WhatsApp/mobile number, secondary phone, email, GitHub URL, LinkedIn URL, suburb, city, state/province, citizenship, South African ID number, passport number (if non-SA citizen), date of birth, notice period, and current Rand salary + frequency.',
+                  'CRITICAL DISCREET MARKETING REQUIREMENT: Also generate `speculativePitch` (third-person sales overview) and for EVERY `workHistory` entry, populate `industry` and `anonymizedSummary` completely stripping the candidate name, company name, proprietary product names, and personal identifiers so potential clients cannot identify the candidate or employer.',
+                ].join(' '),
+              },
+            ],
+          },
+        ],
         systemInstruction:
           'You are Expertism’s South African & international recruitment CV extraction engine. Extract facts accurately without hallucinating, and write discreet anonymized summaries for speculative client marketing.',
         responseSchema: CV_PARSE_SCHEMA,
@@ -762,8 +954,19 @@ async function startServer() {
       let parsedObj: Record<string, unknown>;
       try {
         parsedObj = JSON.parse(rawJson) as Record<string, unknown>;
-      } catch {
-        res.status(502).json({ error: 'CV parser returned malformed JSON output. Please try again.' });
+      } catch (parseErr) {
+        console.error('[CV Parse Error]', {
+          mode: reqMode,
+          fileName,
+          statusCode: 422,
+          stage: 'json-parse',
+          message: parseErr instanceof Error ? parseErr.message : 'Malformed JSON returned by AI',
+        });
+        res.status(422).json({
+          error: 'CV parser returned malformed JSON output. Please try again.',
+          statusCode: 422,
+          stage: 'json-parse',
+        });
         return;
       }
 
@@ -776,6 +979,7 @@ async function startServer() {
 
       let savedToDatabase = false;
       let candidateId: string | undefined;
+      let savedAttachments: StoredAttachmentMeta[] = [];
       let saveError: string | undefined;
 
       if (autoSave && idToken && ownerId) {
@@ -796,11 +1000,26 @@ async function startServer() {
             assignedJobId,
             assignedClientName,
             recruiterNotes,
+            uploadedFile: file
+              ? {
+                  originalname: file.originalname,
+                  mimetype: file.mimetype,
+                  buffer: file.buffer,
+                }
+              : undefined,
           });
           savedToDatabase = true;
           candidateId = saved.candidateId;
+          savedAttachments = saved.attachments;
         } catch (err) {
           saveError = err instanceof Error ? err.message : 'Failed to commit parsed candidate to Firestore.';
+          console.error('[CV Auto-Save Error]', {
+            mode: reqMode,
+            fileName,
+            ownerId,
+            stage: 'database-save',
+            message: saveError,
+          });
         }
       }
 
@@ -808,6 +1027,7 @@ async function startServer() {
         candidate,
         candidateId,
         savedToDatabase,
+        attachments: savedAttachments,
         saveError,
         extractedMeta: {
           fileName,
@@ -818,12 +1038,39 @@ async function startServer() {
       });
     } catch (err) {
       if (err instanceof HttpStatusError) {
-        res.status(err.statusCode).json({ error: err.message });
+        const safeStatus = toSafeApiHttpStatus(err.statusCode, err.statusCode === 429);
+        console.error('[CV Parse Error]', {
+          mode: reqMode,
+          fileName,
+          statusCode: safeStatus,
+          upstreamStatusCode: err.upstreamStatusCode,
+          stage: err.stage || 'cv-parse',
+          message: err.message,
+          details: err.details,
+        });
+        res.status(safeStatus).json({
+          error: err.message,
+          statusCode: safeStatus,
+          upstreamStatusCode: err.upstreamStatusCode,
+          stage: err.stage || 'cv-parse',
+          details: err.details,
+        });
         return;
       }
       const message = err instanceof Error ? err.message : 'Unexpected error while parsing CV.';
-      console.error('CV parse error:', err);
-      res.status(500).json({ error: message });
+      console.error('[CV Parse Error]', {
+        mode: reqMode,
+        fileName,
+        statusCode: 500,
+        stage: 'cv-parse',
+        message,
+        err,
+      });
+      res.status(500).json({
+        error: message,
+        statusCode: 500,
+        stage: 'cv-parse',
+      });
     }
   });
 
@@ -898,7 +1145,7 @@ async function startServer() {
           polishedHighlights?: string[];
         };
       } catch {
-        res.status(502).json({ error: 'Resume polish returned malformed JSON. Please try again.' });
+        res.status(422).json({ error: 'Resume polish returned malformed JSON. Please try again.' });
         return;
       }
 
@@ -910,7 +1157,8 @@ async function startServer() {
       });
     } catch (err) {
       if (err instanceof HttpStatusError) {
-        res.status(err.statusCode).json({ error: err.message });
+        const safeStatus = toSafeApiHttpStatus(err.statusCode, err.statusCode === 429);
+        res.status(safeStatus).json({ error: err.message, statusCode: safeStatus });
         return;
       }
       const message = err instanceof Error ? err.message : 'Failed to polish document copy.';
@@ -1101,6 +1349,165 @@ async function startServer() {
     }
   });
 
+  // Authenticated upload of labeled candidate attachment (Original CV, ID, Passport, Formatted CV, Candidate Summary)
+  app.post(
+    '/api/candidates/:candidateId/attachments',
+    upload.single('file'),
+    async (req, res) => {
+      try {
+        const authUser = await verifyFirebaseIdToken(req);
+        if (!authUser) {
+          res.status(401).json({ error: 'Authentication required to upload candidate attachments.' });
+          return;
+        }
+
+        const { candidateId } = req.params;
+        if (!isSafeSegment(candidateId) || !isSafeSegment(authUser.uid)) {
+          res.status(400).json({ error: 'Invalid candidate identifier.' });
+          return;
+        }
+
+        const rawLabel = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+        if (!(VALID_ATTACHMENT_LABELS as readonly string[]).includes(rawLabel)) {
+          res.status(400).json({
+            error: `Attachment label must be one of: ${VALID_ATTACHMENT_LABELS.join(', ')}.`,
+          });
+          return;
+        }
+
+        if (!req.file) {
+          res.status(400).json({ error: 'Please select a file to upload as a candidate attachment.' });
+          return;
+        }
+
+        const meta = saveCandidateAttachmentFile({
+          uid: authUser.uid,
+          candidateId,
+          label: rawLabel as (typeof VALID_ATTACHMENT_LABELS)[number],
+          fileName: req.file.originalname || `${rawLabel.replace(/\s+/g, '_')}.pdf`,
+          mimeType: req.file.mimetype || 'application/octet-stream',
+          buffer: req.file.buffer,
+        });
+
+        res.json(meta);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to store candidate attachment.';
+        console.error('Attachment upload error:', err);
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  // Authenticated download/view of labeled candidate attachment
+  app.get('/api/candidates/:candidateId/attachments/:attachmentId', async (req, res) => {
+    try {
+      const authUser = await verifyFirebaseIdToken(req);
+      if (!authUser) {
+        res.status(401).json({ error: 'Authentication required to view candidate attachments.' });
+        return;
+      }
+
+      const { candidateId, attachmentId } = req.params;
+      if (
+        !isSafeSegment(candidateId) ||
+        !isSafeSegment(authUser.uid) ||
+        !isSafeSegment(attachmentId)
+      ) {
+        res.status(400).json({ error: 'Invalid attachment request.' });
+        return;
+      }
+
+      const dirPath = path.join(UPLOADS_ROOT, authUser.uid, candidateId);
+      const binPath = path.join(dirPath, `${attachmentId}.bin`);
+      const metaPath = path.join(dirPath, `${attachmentId}.meta.json`);
+      if (!fs.existsSync(binPath)) {
+        res.status(404).json({ error: 'Attachment not found on server. Please upload it again.' });
+        return;
+      }
+
+      let fileName = `${attachmentId}.bin`;
+      let mimeType = 'application/octet-stream';
+      if (fs.existsSync(metaPath)) {
+        try {
+          const parsedMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<StoredAttachmentMeta>;
+          if (parsedMeta.fileName) fileName = parsedMeta.fileName;
+          if (parsedMeta.mimeType) mimeType = parsedMeta.mimeType;
+        } catch {
+          // Ignore corrupted meta file and use fallback headers
+        }
+      }
+
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader(
+        'Content-Disposition',
+        `inline; filename="${fileName.replace(/["\r\n]/g, '_')}"`
+      );
+      fs.createReadStream(binPath).pipe(res);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to read attachment.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Authenticated deletion of labeled candidate attachment
+  app.delete('/api/candidates/:candidateId/attachments/:attachmentId', async (req, res) => {
+    try {
+      const authUser = await verifyFirebaseIdToken(req);
+      if (!authUser) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const { candidateId, attachmentId } = req.params;
+      if (
+        !isSafeSegment(candidateId) ||
+        !isSafeSegment(authUser.uid) ||
+        !isSafeSegment(attachmentId)
+      ) {
+        res.status(400).json({ error: 'Invalid attachment request.' });
+        return;
+      }
+
+      const dirPath = path.join(UPLOADS_ROOT, authUser.uid, candidateId);
+      const binPath = path.join(dirPath, `${attachmentId}.bin`);
+      const metaPath = path.join(dirPath, `${attachmentId}.meta.json`);
+      if (fs.existsSync(binPath)) fs.unlinkSync(binPath);
+      if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+
+      res.json({ ok: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to delete attachment.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Authenticated cleanup of all stored PDF uploads for the signed-in recruiter
+  app.delete('/api/workspace/uploads', async (req, res) => {
+    try {
+      const authUser = await verifyFirebaseIdToken(req);
+      if (!authUser) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (!isSafeSegment(authUser.uid)) {
+        res.status(400).json({ error: 'Invalid user identifier.' });
+        return;
+      }
+      const userUploadDir = path.resolve(UPLOADS_ROOT, authUser.uid);
+      if (!userUploadDir.startsWith(UPLOADS_ROOT + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload directory path.' });
+        return;
+      }
+      if (fs.existsSync(userUploadDir)) {
+        fs.rmSync(userUploadDir, { recursive: true, force: true });
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to clear uploaded documents.';
+      res.status(500).json({ error: message });
+    }
+  });
+
   // Ensure unknown /api/* routes return JSON instead of falling through to SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
@@ -1133,9 +1540,11 @@ async function startServer() {
         return;
       }
 
-      const status = typeof anyErr?.status === 'number' && anyErr.status >= 400 ? anyErr.status : 500;
+      const rawStatus = typeof anyErr?.status === 'number' && anyErr.status >= 400 ? anyErr.status : 500;
+      const status = toSafeApiHttpStatus(rawStatus, rawStatus === 503);
       res.status(status).json({
         error: anyErr?.message || 'Unexpected server error.',
+        statusCode: status,
       });
       return;
     }
@@ -1144,32 +1553,57 @@ async function startServer() {
   });
 
   if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        ...(hmrDisabled ? { hmr: false, ws: false } : { ws: { server: httpServer } }),
-      },
-      plugins: hmrDisabled
-        ? [
-            {
-              name: 'disable-vite-client-ws-when-hmr-off',
-              transform(code, id) {
-                if (id.includes('vite/dist/client/client.mjs')) {
-                  return code.replace(
-                    'transport.connect(createHMRHandler(handleMessage));',
-                    '/* HMR disabled: WebSocket transport skipped */'
-                  );
-                }
-                return null;
-              },
-            },
-          ]
-        : [],
-      appType: 'spa',
+    let viteMiddleware: express.RequestHandler | null = null;
+    const viteInitPromise = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: {
+            middlewareMode: true,
+            ...(hmrDisabled ? { hmr: false, ws: false } : { ws: { server: httpServer } }),
+          },
+          plugins: hmrDisabled
+            ? [
+                {
+                  name: 'disable-vite-client-ws-when-hmr-off',
+                  transform(code, id) {
+                    if (id.includes('vite/dist/client/client.mjs')) {
+                      return code.replace(
+                        'transport.connect(createHMRHandler(handleMessage));',
+                        '/* HMR disabled: WebSocket transport skipped */'
+                      );
+                    }
+                    return null;
+                  },
+                },
+              ]
+            : [],
+          appType: 'spa',
+        })
+      )
+      .then((vite) => {
+        viteMiddleware = vite.middlewares;
+        viteReady = true;
+        console.log('Vite development middleware ready.');
+      })
+      .catch((err) => {
+        console.error('Failed to initialize Vite middleware:', err);
+      });
+
+    app.use(async (req, res, next) => {
+      if (req.path.startsWith('/api')) {
+        next();
+        return;
+      }
+      if (!viteMiddleware) {
+        await viteInitPromise;
+      }
+      if (viteMiddleware) {
+        viteMiddleware(req, res, next);
+      } else {
+        res.status(503).send('Development bundler failed to initialize. Check server logs.');
+      }
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
@@ -1183,4 +1617,11 @@ async function startServer() {
   });
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server UnhandledRejection]', reason);
+});
+
+startServer().catch((err) => {
+  console.error('[Server Fatal Startup Error]', err);
+  process.exit(1);
+});

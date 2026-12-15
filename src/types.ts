@@ -33,6 +33,33 @@ export const NOTICE_PERIOD_OPTIONS: Exclude<NoticePeriodOption, ''>[] = [
 
 export type SalaryFrequencyOption = '' | 'Per Month' | 'Per Hour';
 
+export type CandidateType = 'Unqualified' | 'Qualified';
+
+export type CandidateAttachmentLabel =
+  | 'Original CV'
+  | 'ID'
+  | 'Passport'
+  | 'Formatted CV'
+  | 'Candidate Summary';
+
+export const CANDIDATE_ATTACHMENT_LABELS: CandidateAttachmentLabel[] = [
+  'Original CV',
+  'ID',
+  'Passport',
+  'Formatted CV',
+  'Candidate Summary',
+];
+
+export interface CandidateAttachment {
+  id: string;
+  label: CandidateAttachmentLabel;
+  fileName: string;
+  url: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAt: string;
+}
+
 export type CandidateDocumentSlot = 'formatted_resume' | 'candidate_summary';
 
 export interface CandidateDocRef {
@@ -102,7 +129,7 @@ export const CLIENT_STAGES: ClientPipelineStage[] = [
   'Inactive',
 ];
 
-export type ActivityEntityType = 'Candidate' | 'Client' | 'Job' | 'Submission';
+export type ActivityEntityType = 'Candidate' | 'Client' | 'Contact' | 'Job' | 'Submission';
 export type ActivityActionType =
   | 'CV Parsed'
   | 'Stage Updated'
@@ -113,7 +140,10 @@ export type ActivityActionType =
   | 'Job Created'
   | 'Document Uploaded'
   | 'Word Doc Exported'
-  | 'Candidate Submitted';
+  | 'Candidate Submitted'
+  | 'Document Template Saved'
+  | 'Contact Added'
+  | 'Qualification Updated';
 
 export interface WorkHistoryEntry {
   company: string;
@@ -134,6 +164,7 @@ export interface Candidate {
   id: string;
   ownerId: string;
   candidateNumber: string;
+  candidateType: CandidateType;
   fullName: string;
   currentTitle: string;
   email: string;
@@ -163,6 +194,10 @@ export interface Candidate {
   certifications: string[];
   languages: string[];
   sourceFileName: string;
+  cvParsed: boolean;
+  formattedResumeGenerated: boolean;
+  candidateSummaryGenerated: boolean;
+  attachments: CandidateAttachment[];
   stage: CandidateStage;
   assignedJobId: string;
   assignedClientName: string;
@@ -214,6 +249,24 @@ export interface Client {
   updatedAt?: unknown;
 }
 
+export interface Contact {
+  id: string;
+  ownerId: string;
+  clientId: string;
+  clientName: string;
+  fullName: string;
+  jobTitle: string;
+  department: string;
+  email: string;
+  phone: string;
+  mobilePhone: string;
+  linkedinUrl: string;
+  isPrimary: boolean;
+  notes: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export interface Submission {
   id: string;
   ownerId: string;
@@ -245,6 +298,84 @@ export interface EmailTemplate {
   isDefault: boolean;
   subject: string;
   body: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type DocumentSectionId =
+  | 'recruiter_notes'
+  | 'summary'
+  | 'skills'
+  | 'experience'
+  | 'education'
+  | 'certifications';
+
+export const DOCUMENT_SECTION_IDS: DocumentSectionId[] = [
+  'recruiter_notes',
+  'summary',
+  'skills',
+  'experience',
+  'education',
+  'certifications',
+];
+
+export type DocumentLayoutStyle =
+  | 'executive'
+  | 'classic'
+  | 'modern_split'
+  | 'compact_brief';
+
+export type DocumentFontFamily = 'sans' | 'serif' | 'editorial';
+export type DocumentHeadingStyle = 'underline' | 'shaded_bar' | 'minimal_caps';
+export type DocumentDensity = 'compact' | 'standard' | 'spacious';
+export type DocumentSkillsLayout = 'inline_dots' | 'columns';
+export type DocumentHeaderAlignment = 'left' | 'center';
+
+export interface DocumentSectionTitles {
+  recruiter_notes: string;
+  summary: string;
+  skills: string;
+  experience: string;
+  education: string;
+  certifications: string;
+}
+
+export interface DocumentCustomizationConfig {
+  documentType: CandidateDocumentSlot;
+  layoutStyle: DocumentLayoutStyle;
+  accentColor: string;
+  fontFamily: DocumentFontFamily;
+  headerAlignment: DocumentHeaderAlignment;
+  sectionHeadingStyle: DocumentHeadingStyle;
+  density: DocumentDensity;
+  skillsLayout: DocumentSkillsLayout;
+  agencyBrandName: string;
+  agencySubtitle: string;
+  footerText: string;
+  confidentialityClause: string;
+  includeAgencyHeader: boolean;
+  includeFooter: boolean;
+  includeContactDetails: boolean;
+  includeLocation: boolean;
+  includeIdAndCitizenship: boolean;
+  includeSalaryAndNotice: boolean;
+  useAnonymizedWorkHistory: boolean;
+  includeSummarySection: boolean;
+  includeSkillsSection: boolean;
+  includeExperienceSection: boolean;
+  includeEducation: boolean;
+  includeCertificationsSection: boolean;
+  includeRecruiterNotes: boolean;
+  sectionOrder: DocumentSectionId[];
+  sectionTitles: DocumentSectionTitles;
+}
+
+export interface DocumentTemplate extends DocumentCustomizationConfig {
+  id: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  isDefault: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

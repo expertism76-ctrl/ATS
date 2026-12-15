@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Trash2, X } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Plus, Trash2, Users, X } from 'lucide-react';
 import {
   createClientRecord,
   deleteClientRecord,
@@ -11,20 +11,27 @@ import {
   type Client,
   type ClientPipelineStage,
   type ClientRelationshipType,
+  type Contact,
 } from '../types';
 
 interface ClientModalProps {
   ownerId: string;
   client: Client | null;
+  contacts?: Contact[];
   defaultRelationship?: ClientRelationshipType;
   onClose: () => void;
+  onAddContactForClient?: (clientId: string) => void;
+  onEditContact?: (contact: Contact) => void;
 }
 
 export const ClientModal: React.FC<ClientModalProps> = ({
   ownerId,
   client,
+  contacts = [],
   defaultRelationship = 'Lead',
   onClose,
+  onAddContactForClient,
+  onEditContact,
 }) => {
   const [form, setForm] = useState<ClientInput>(() =>
     client
@@ -62,7 +69,13 @@ export const ClientModal: React.FC<ClientModalProps> = ({
         }
   );
   const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const linkedContacts = useMemo(
+    () => (client ? contacts.filter((c) => c.clientId === client.id) : []),
+    [client, contacts]
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -90,7 +103,7 @@ export const ClientModal: React.FC<ClientModalProps> = ({
     if (!client) return;
     setSaving(true);
     try {
-      await deleteClientRecord(client.id);
+      await deleteClientRecord(client.id, ownerId);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete account.');
@@ -297,21 +310,108 @@ export const ClientModal: React.FC<ClientModalProps> = ({
             />
           </div>
 
+          {client && (
+            <div className="pt-4 border-t border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Users className="w-4 h-4 text-slate-500" />
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    Linked Contacts ({linkedContacts.length})
+                  </h3>
+                </div>
+                {onAddContactForClient && (
+                  <button
+                    type="button"
+                    onClick={() => onAddContactForClient(client.id)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Contact
+                  </button>
+                )}
+              </div>
+
+              {linkedContacts.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No contacts linked yet. Contacts added here are permanently associated with {client.companyName}.
+                </p>
+              ) : (
+                <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
+                  {linkedContacts.map((cnt) => (
+                    <div
+                      key={cnt.id}
+                      className="px-3 py-2 flex items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-900 truncate">
+                          {cnt.fullName}
+                          {cnt.isPrimary ? (
+                            <span className="ml-1.5 text-[11px] font-semibold text-blue-700">
+                              · Primary
+                            </span>
+                          ) : null}
+                          {cnt.jobTitle ? (
+                            <span className="font-normal text-slate-500"> · {cnt.jobTitle}</span>
+                          ) : null}
+                        </div>
+                        <div className="text-slate-500 truncate">
+                          {[cnt.email, cnt.phone || cnt.mobilePhone].filter(Boolean).join(' · ') ||
+                            'No contact details'}
+                        </div>
+                      </div>
+                      {onEditContact && (
+                        <button
+                          type="button"
+                          onClick={() => onEditContact(cnt)}
+                          className="text-blue-700 hover:text-blue-800 font-medium whitespace-nowrap shrink-0"
+                        >
+                          Edit
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {error && <p className="text-xs text-red-600">{error}</p>}
         </div>
 
         <div className="flex items-center justify-between gap-3 px-6 py-4 border-t border-slate-200 bg-slate-50">
           <div>
-            {client && (
+            {client && !confirmDelete && (
               <button
                 type="button"
                 disabled={saving}
-                onClick={handleDelete}
+                onClick={() => setConfirmDelete(true)}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 Delete Account
               </button>
+            )}
+            {client && confirmDelete && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleDelete}
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg whitespace-nowrap"
+                >
+                  {linkedContacts.length > 0
+                    ? `Delete Account & ${linkedContacts.length} Contact(s)`
+                    : 'Confirm Delete'}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setConfirmDelete(false)}
+                  className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-lg hover:bg-slate-200/60 whitespace-nowrap"
+                >
+                  Cancel
+                </button>
+              </div>
             )}
           </div>
           <div className="flex items-center gap-3">

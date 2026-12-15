@@ -18,6 +18,14 @@
           "minLength": 1,
           "maxLength": 40
         },
+        "candidateType": {
+          "type": "string",
+          "description": "Qualification status computed from the 5 mandatory checklist requirements.",
+          "enum": [
+            "Unqualified",
+            "Qualified"
+          ]
+        },
         "fullName": {
           "type": "string",
           "description": "Full name of the candidate.",
@@ -167,6 +175,22 @@
           "description": "Original uploaded CV filename.",
           "maxLength": 200
         },
+        "cvParsed": {
+          "type": "boolean",
+          "description": "True when a CV has been uploaded or parsed for this candidate."
+        },
+        "formattedResumeGenerated": {
+          "type": "boolean",
+          "description": "True when the system has generated a Formatted Resume from the database record."
+        },
+        "candidateSummaryGenerated": {
+          "type": "boolean",
+          "description": "True when the system has generated a Candidate Summary using a document template."
+        },
+        "attachments": {
+          "type": "array",
+          "description": "Bounded list of up to 20 labeled candidate attachments (Original CV, ID, Passport, Formatted CV, Candidate Summary)."
+        },
         "stage": {
           "type": "string",
           "description": "Current ATS pipeline stage.",
@@ -217,6 +241,7 @@
       "required": [
         "ownerId",
         "candidateNumber",
+        "candidateType",
         "fullName",
         "currentTitle",
         "email",
@@ -246,6 +271,10 @@
         "certifications",
         "languages",
         "sourceFileName",
+        "cvParsed",
+        "formattedResumeGenerated",
+        "candidateSummaryGenerated",
+        "attachments",
         "stage",
         "assignedJobId",
         "assignedClientName",
@@ -508,6 +537,112 @@
         "updatedAt"
       ]
     },
+    "Contact": {
+      "title": "Contact",
+      "description": "Company contact person strictly linked to a parent Client/Company record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientId": {
+          "type": "string",
+          "description": "Required parent Client/Company document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "jobTitle": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "department": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "mobilePhone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "linkedinUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "isPrimary": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "clientId",
+        "clientName",
+        "fullName",
+        "jobTitle",
+        "department",
+        "email",
+        "phone",
+        "mobilePhone",
+        "linkedinUrl",
+        "isPrimary",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceMeta": {
+      "title": "WorkspaceMeta",
+      "description": "Per-user workspace state flags including one-time reset tracking.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cleared20261209": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "cleared20261209", "updatedAt"]
+    },
     "Submission": {
       "title": "Submission",
       "description": "Record of submitting a candidate to a Live Job or Lead with email template and attached PDF document.",
@@ -687,6 +822,143 @@
         "updatedAt"
       ]
     },
+    "DocumentTemplate": {
+      "title": "DocumentTemplate",
+      "description": "Customizable document design template controlling layout, typography, accent colors, branding headers/footers, section ordering, section titles, and field visibility for Formatted Resumes and Candidate Summaries.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "documentType": {
+          "type": "string",
+          "enum": ["formatted_resume", "candidate_summary"]
+        },
+        "isDefault": {
+          "type": "boolean"
+        },
+        "layoutStyle": {
+          "type": "string",
+          "enum": ["executive", "classic", "modern_split", "compact_brief"]
+        },
+        "accentColor": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "fontFamily": {
+          "type": "string",
+          "enum": ["sans", "serif", "editorial"]
+        },
+        "headerAlignment": {
+          "type": "string",
+          "enum": ["left", "center"]
+        },
+        "sectionHeadingStyle": {
+          "type": "string",
+          "enum": ["underline", "shaded_bar", "minimal_caps"]
+        },
+        "density": {
+          "type": "string",
+          "enum": ["compact", "standard", "spacious"]
+        },
+        "skillsLayout": {
+          "type": "string",
+          "enum": ["inline_dots", "columns"]
+        },
+        "agencyBrandName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "agencySubtitle": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "footerText": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "confidentialityClause": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "includeAgencyHeader": { "type": "boolean" },
+        "includeFooter": { "type": "boolean" },
+        "includeContactDetails": { "type": "boolean" },
+        "includeLocation": { "type": "boolean" },
+        "includeIdAndCitizenship": { "type": "boolean" },
+        "includeSalaryAndNotice": { "type": "boolean" },
+        "useAnonymizedWorkHistory": { "type": "boolean" },
+        "includeSummarySection": { "type": "boolean" },
+        "includeSkillsSection": { "type": "boolean" },
+        "includeExperienceSection": { "type": "boolean" },
+        "includeEducation": { "type": "boolean" },
+        "includeCertificationsSection": { "type": "boolean" },
+        "includeRecruiterNotes": { "type": "boolean" },
+        "sectionOrder": {
+          "type": "array",
+          "description": "Ordered list of section identifiers."
+        },
+        "sectionTitles": {
+          "type": "object",
+          "description": "Custom headings for each resume/summary section."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "description",
+        "documentType",
+        "isDefault",
+        "layoutStyle",
+        "accentColor",
+        "fontFamily",
+        "headerAlignment",
+        "sectionHeadingStyle",
+        "density",
+        "skillsLayout",
+        "agencyBrandName",
+        "agencySubtitle",
+        "footerText",
+        "confidentialityClause",
+        "includeAgencyHeader",
+        "includeFooter",
+        "includeContactDetails",
+        "includeLocation",
+        "includeIdAndCitizenship",
+        "includeSalaryAndNotice",
+        "useAnonymizedWorkHistory",
+        "includeSummarySection",
+        "includeSkillsSection",
+        "includeExperienceSection",
+        "includeEducation",
+        "includeCertificationsSection",
+        "includeRecruiterNotes",
+        "sectionOrder",
+        "sectionTitles",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "Activity": {
       "title": "Activity",
       "description": "Audit and relationship timeline event across candidates, clients, and jobs.",
@@ -705,6 +977,7 @@
           "enum": [
             "Candidate",
             "Client",
+            "Contact",
             "Job",
             "Submission"
           ]
@@ -735,7 +1008,10 @@
             "Job Created",
             "Document Uploaded",
             "Word Doc Exported",
-            "Candidate Submitted"
+            "Candidate Submitted",
+            "Document Template Saved",
+            "Contact Added",
+            "Qualification Updated"
           ]
         },
         "summary": {
@@ -774,6 +1050,14 @@
       "schema": { "$ref": "#/entities/Client" },
       "description": "Active customers and prospective client leads."
     },
+    "/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/Contact" },
+      "description": "Client company contacts strictly associated with a parent Client record."
+    },
+    "/workspaceMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMeta" },
+      "description": "Per-user workspace state flags."
+    },
     "/submissions/{submissionId}": {
       "schema": { "$ref": "#/entities/Submission" },
       "description": "Candidate submission history linking candidates, jobs, email templates, and attached documents."
@@ -781,6 +1065,10 @@
     "/emailTemplates/{templateId}": {
       "schema": { "$ref": "#/entities/EmailTemplate" },
       "description": "Customizable predetermined email templates for Live Job and Lead submissions."
+    },
+    "/documentTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/DocumentTemplate" },
+      "description": "Customizable document design and content templates for Formatted Resumes and Candidate Summaries."
     },
     "/activities/{activityId}": {
       "schema": { "$ref": "#/entities/Activity" },

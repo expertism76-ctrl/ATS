@@ -1,22 +1,43 @@
 import {
+  collection,
   deleteDoc,
   doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   type ActivityActionType,
   type ActivityEntityType,
   type Candidate,
+  CANDIDATE_ATTACHMENT_LABELS,
+  type CandidateAttachment,
+  type CandidateAttachmentLabel,
   type CandidateDocRef,
   type CandidateDocumentSlot,
   type CandidateStage,
+  type CandidateType,
   type Client,
   type ClientPipelineStage,
   type ClientRelationshipType,
+  type Contact,
+  DOCUMENT_SECTION_IDS,
+  type DocumentDensity,
+  type DocumentFontFamily,
+  type DocumentHeaderAlignment,
+  type DocumentHeadingStyle,
+  type DocumentLayoutStyle,
+  type DocumentSectionId,
+  type DocumentSectionTitles,
+  type DocumentSkillsLayout,
+  type DocumentTemplate,
   type EmailTemplate,
   EMPTY_DOC_REF,
   FIELD_LIMITS,
@@ -29,6 +50,10 @@ import {
   type SalaryFrequencyOption,
   type SubmissionStatus,
 } from '../types';
+import {
+  evaluateCandidateQualification,
+  SUBMISSION_LOCK_TOOLTIP,
+} from '../utils/candidateQualification';
 
 function clamp(str: string | undefined, max: number): string {
   return (str ?? '').trim().slice(0, max);
@@ -62,6 +87,30 @@ function normalizeDocRef(raw: unknown): CandidateDocRef {
     sizeBytes: Math.max(0, Math.min(25000000, Number(obj.sizeBytes) || 0)),
     uploadedAt: clamp(typeof obj.uploadedAt === 'string' ? obj.uploadedAt : '', 60),
   };
+}
+
+export function normalizeAttachments(raw: unknown): CandidateAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const validLabels = new Set<string>(CANDIDATE_ATTACHMENT_LABELS);
+  const out: CandidateAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawLabel = typeof obj.label === 'string' ? obj.label.trim() : '';
+    const fileName = clamp(typeof obj.fileName === 'string' ? obj.fileName : '', 200);
+    if (!validLabels.has(rawLabel) || !fileName) continue;
+    out.push({
+      id: clamp(typeof obj.id === 'string' ? obj.id : '', 80) || generateRecordId('att'),
+      label: rawLabel as CandidateAttachmentLabel,
+      fileName,
+      url: clamp(typeof obj.url === 'string' ? obj.url : '', 400),
+      mimeType: clamp(typeof obj.mimeType === 'string' ? obj.mimeType : '', 120) || 'application/octet-stream',
+      sizeBytes: Math.max(0, Math.min(25000000, Number(obj.sizeBytes) || 0)),
+      uploadedAt: clamp(typeof obj.uploadedAt === 'string' ? obj.uploadedAt : '', 60) || new Date().toISOString(),
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
 }
 
 export function normalizeCandidateRecord(id: string, raw: Record<string, unknown>): Candidate {
@@ -112,7 +161,15 @@ export function normalizeCandidateRecord(id: string, raw: Record<string, unknown
       })
     : [];
 
-  return {
+  const sourceFileName = typeof raw.sourceFileName === 'string' ? raw.sourceFileName : '';
+  const attachments = normalizeAttachments(raw.attachments);
+  const cvParsed = raw.cvParsed === true || Boolean(sourceFileName.trim());
+  const formattedResumeGenerated = raw.formattedResumeGenerated === true;
+  const candidateSummaryGenerated = raw.candidateSummaryGenerated === true;
+  const formattedResumeDoc = normalizeDocRef(raw.formattedResumeDoc);
+  const candidateSummaryDoc = normalizeDocRef(raw.candidateSummaryDoc);
+
+  const baseCandidate: Candidate = {
     id,
     ownerId: typeof raw.ownerId === 'string' ? raw.ownerId : '',
     candidateNumber:
@@ -154,16 +211,24 @@ export function normalizeCandidateRecord(id: string, raw: Record<string, unknown
     languages: Array.isArray(raw.languages)
       ? raw.languages.filter((s): s is string => typeof s === 'string')
       : [],
-    sourceFileName: typeof raw.sourceFileName === 'string' ? raw.sourceFileName : '',
+    sourceFileName,
     stage,
     assignedJobId: typeof raw.assignedJobId === 'string' ? raw.assignedJobId : '',
     assignedClientName: typeof raw.assignedClientName === 'string' ? raw.assignedClientName : '',
     recruiterNotes: typeof raw.recruiterNotes === 'string' ? raw.recruiterNotes : '',
-    formattedResumeDoc: normalizeDocRef(raw.formattedResumeDoc),
-    candidateSummaryDoc: normalizeDocRef(raw.candidateSummaryDoc),
+    formattedResumeDoc,
+    candidateSummaryDoc,
+    candidateType: 'Unqualified',
+    cvParsed,
+    formattedResumeGenerated,
+    candidateSummaryGenerated,
+    attachments,
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
+
+  baseCandidate.candidateType = evaluateCandidateQualification(baseCandidate).candidateType;
+  return baseCandidate;
 }
 
 export function normalizeJobRecord(id: string, raw: Record<string, unknown>): Job {
@@ -185,6 +250,26 @@ export function normalizeJobRecord(id: string, raw: Record<string, unknown>): Jo
     requiredSkills: Array.isArray(raw.requiredSkills)
       ? raw.requiredSkills.filter((s): s is string => typeof s === 'string')
       : [],
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+  };
+}
+
+export function normalizeContactRecord(id: string, raw: Record<string, unknown>): Contact {
+  return {
+    id,
+    ownerId: typeof raw.ownerId === 'string' ? raw.ownerId : '',
+    clientId: typeof raw.clientId === 'string' ? raw.clientId : '',
+    clientName: typeof raw.clientName === 'string' ? raw.clientName : 'Client Account',
+    fullName: typeof raw.fullName === 'string' ? raw.fullName : 'Unnamed Contact',
+    jobTitle: typeof raw.jobTitle === 'string' ? raw.jobTitle : '',
+    department: typeof raw.department === 'string' ? raw.department : '',
+    email: typeof raw.email === 'string' ? raw.email : '',
+    phone: typeof raw.phone === 'string' ? raw.phone : '',
+    mobilePhone: typeof raw.mobilePhone === 'string' ? raw.mobilePhone : '',
+    linkedinUrl: typeof raw.linkedinUrl === 'string' ? raw.linkedinUrl : '',
+    isPrimary: Boolean(raw.isPrimary),
+    notes: typeof raw.notes === 'string' ? raw.notes : '',
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
@@ -217,14 +302,21 @@ export async function logActivity(params: {
 
 export type CandidateInput = Omit<Candidate, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>;
 
-function buildSanitizedCandidatePayload(ownerId: string, data: CandidateInput) {
+export function buildSanitizedCandidatePayload(ownerId: string, data: CandidateInput) {
   const suburb = clamp(data.suburb, 120);
   const city = clamp(data.city, 120);
   const state = clamp(data.state, 120);
   const location = clamp(data.location, FIELD_LIMITS.locationMax) || [suburb, city, state].filter(Boolean).join(', ');
   const isSouthAfrican = (data.citizenship || '').toLowerCase().includes('south africa');
+  const sourceFileName = clamp(data.sourceFileName, 200);
+  const attachments = normalizeAttachments(data.attachments);
+  const cvParsed = Boolean(data.cvParsed || sourceFileName);
+  const formattedResumeGenerated = Boolean(data.formattedResumeGenerated);
+  const candidateSummaryGenerated = Boolean(data.candidateSummaryGenerated);
+  const formattedResumeDoc = normalizeDocRef(data.formattedResumeDoc);
+  const candidateSummaryDoc = normalizeDocRef(data.candidateSummaryDoc);
 
-  return {
+  const base = {
     ownerId,
     candidateNumber: clamp(data.candidateNumber, FIELD_LIMITS.candidateNumberMax) || generateCandidateNumber(),
     fullName: clamp(data.fullName, FIELD_LIMITS.nameMax) || 'Unnamed Candidate',
@@ -243,14 +335,13 @@ function buildSanitizedCandidatePayload(ownerId: string, data: CandidateInput) {
     passportNumber: isSouthAfrican ? '' : clamp(data.passportNumber, 60),
     idNumber: clamp(data.idNumber, 60),
     dateOfBirth: clamp(data.dateOfBirth, 40),
-    noticePeriod: (NOTICE_PERIOD_OPTIONS as readonly string[]).includes(data.noticePeriod)
+    noticePeriod: ((NOTICE_PERIOD_OPTIONS as readonly string[]).includes(data.noticePeriod)
       ? data.noticePeriod
-      : '',
+      : '') as NoticePeriodOption,
     currentSalary: Math.max(0, Math.min(100000000, Math.round(Number(data.currentSalary) || 0))),
-    salaryFrequency:
-      data.salaryFrequency === 'Per Month' || data.salaryFrequency === 'Per Hour'
-        ? data.salaryFrequency
-        : '',
+    salaryFrequency: (data.salaryFrequency === 'Per Month' || data.salaryFrequency === 'Per Hour'
+      ? data.salaryFrequency
+      : '') as SalaryFrequencyOption,
     desiredCompensation: clamp(data.desiredCompensation, 80),
     yearsExperience: Math.max(0, Math.min(70, Number(data.yearsExperience) || 0)),
     summary: clamp(data.summary, FIELD_LIMITS.summaryMax),
@@ -275,13 +366,24 @@ function buildSanitizedCandidatePayload(ownerId: string, data: CandidateInput) {
       })),
     certifications: clampList(data.certifications, FIELD_LIMITS.certificationsMax, 100),
     languages: clampList(data.languages, FIELD_LIMITS.languagesMax, 60),
-    sourceFileName: clamp(data.sourceFileName, 200),
+    sourceFileName,
     stage: data.stage || 'Sourced',
     assignedJobId: clamp(data.assignedJobId, FIELD_LIMITS.idMax),
     assignedClientName: clamp(data.assignedClientName, FIELD_LIMITS.nameMax),
     recruiterNotes: clamp(data.recruiterNotes, FIELD_LIMITS.notesMax),
-    formattedResumeDoc: normalizeDocRef(data.formattedResumeDoc),
-    candidateSummaryDoc: normalizeDocRef(data.candidateSummaryDoc),
+    formattedResumeDoc,
+    candidateSummaryDoc,
+    cvParsed,
+    formattedResumeGenerated,
+    candidateSummaryGenerated,
+    attachments,
+  };
+
+  const evaluation = evaluateCandidateQualification(base);
+
+  return {
+    ...base,
+    candidateType: evaluation.candidateType,
   };
 }
 
@@ -314,7 +416,7 @@ export async function updateCandidateRecord(
   ownerId: string,
   candidateId: string,
   data: CandidateInput
-): Promise<void> {
+): Promise<CandidateType> {
   const payload = buildSanitizedCandidatePayload(ownerId, data);
   const { ownerId: _ignoreOwner, ...updatable } = payload;
   try {
@@ -322,8 +424,117 @@ export async function updateCandidateRecord(
       ...updatable,
       updatedAt: serverTimestamp(),
     });
+    return payload.candidateType;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `candidates/${candidateId}`);
+  }
+}
+
+export async function backfillCandidateQualificationFields(candidate: Candidate): Promise<void> {
+  const evaluatedType = evaluateCandidateQualification(candidate).candidateType;
+  try {
+    await updateDoc(doc(db, 'candidates', candidate.id), {
+      candidateType: evaluatedType,
+      cvParsed: candidate.cvParsed,
+      formattedResumeGenerated: candidate.formattedResumeGenerated,
+      candidateSummaryGenerated: candidate.candidateSummaryGenerated,
+      attachments: normalizeAttachments(candidate.attachments),
+    });
+  } catch {
+    // Silent non-blocking migration for pre-existing records
+  }
+}
+
+export async function updateCandidateAttachmentsAndFlags(params: {
+  ownerId: string;
+  candidate: Candidate;
+  attachments: CandidateAttachment[];
+  cvParsed?: boolean;
+  sourceFileName?: string;
+  formattedResumeGenerated?: boolean;
+  candidateSummaryGenerated?: boolean;
+  formattedResumeDoc?: CandidateDocRef;
+  candidateSummaryDoc?: CandidateDocRef;
+  activitySummary?: string;
+}): Promise<CandidateType> {
+  const attachments = normalizeAttachments(params.attachments);
+  const sourceFileName = clamp(
+    params.sourceFileName !== undefined ? params.sourceFileName : params.candidate.sourceFileName,
+    200
+  );
+  const cvParsed =
+    params.cvParsed !== undefined
+      ? params.cvParsed
+      : Boolean(params.candidate.cvParsed || sourceFileName);
+  const formattedResumeGenerated =
+    params.formattedResumeGenerated !== undefined
+      ? params.formattedResumeGenerated
+      : Boolean(params.candidate.formattedResumeGenerated);
+  const candidateSummaryGenerated =
+    params.candidateSummaryGenerated !== undefined
+      ? params.candidateSummaryGenerated
+      : Boolean(params.candidate.candidateSummaryGenerated);
+  const formattedResumeDoc = normalizeDocRef(
+    params.formattedResumeDoc !== undefined
+      ? params.formattedResumeDoc
+      : params.candidate.formattedResumeDoc
+  );
+  const candidateSummaryDoc = normalizeDocRef(
+    params.candidateSummaryDoc !== undefined
+      ? params.candidateSummaryDoc
+      : params.candidate.candidateSummaryDoc
+  );
+
+  const nextCandidate: Candidate = {
+    ...params.candidate,
+    sourceFileName,
+    cvParsed,
+    formattedResumeGenerated,
+    candidateSummaryGenerated,
+    formattedResumeDoc,
+    candidateSummaryDoc,
+    attachments,
+  };
+  const nextType = evaluateCandidateQualification(nextCandidate).candidateType;
+
+  try {
+    await updateDoc(doc(db, 'candidates', params.candidate.id), {
+      sourceFileName,
+      cvParsed,
+      formattedResumeGenerated,
+      candidateSummaryGenerated,
+      formattedResumeDoc,
+      candidateSummaryDoc,
+      attachments,
+      candidateType: nextType,
+      updatedAt: serverTimestamp(),
+    });
+    if (params.activitySummary) {
+      await logActivity({
+        ownerId: params.ownerId,
+        entityType: 'Candidate',
+        entityId: params.candidate.id,
+        entityName: params.candidate.fullName,
+        actionType: 'Document Uploaded',
+        summary: params.activitySummary,
+      });
+    }
+    if (nextType !== params.candidate.candidateType) {
+      await logActivity({
+        ownerId: params.ownerId,
+        entityType: 'Candidate',
+        entityId: params.candidate.id,
+        entityName: params.candidate.fullName,
+        actionType: 'Qualification Updated',
+        summary:
+          nextType === 'Qualified'
+            ? `${params.candidate.fullName} met all 5 requirements and is now Qualified`
+            : `${params.candidate.fullName} reverted to Unqualified`,
+      });
+    }
+    return nextType;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `candidates/${params.candidate.id}`);
   }
 }
 
@@ -357,32 +568,62 @@ export async function updateCandidateStage(params: {
 
 export async function updateCandidateDocumentSlot(params: {
   ownerId: string;
-  candidateId: string;
-  candidateName: string;
+  candidate: Candidate;
   slot: CandidateDocumentSlot;
   docRef: CandidateDocRef;
-}): Promise<void> {
-  const fieldKey = params.slot === 'formatted_resume' ? 'formattedResumeDoc' : 'candidateSummaryDoc';
-  const label = params.slot === 'formatted_resume' ? 'Formatted Resume' : 'Candidate Summary';
+  systemGenerated?: boolean;
+  mimeType?: string;
+}): Promise<{ candidateType: CandidateType; attachments: CandidateAttachment[] }> {
+  const isSummary = params.slot === 'candidate_summary';
+  const attachmentLabel: CandidateAttachmentLabel = isSummary ? 'Candidate Summary' : 'Formatted CV';
+  const slotTitle = isSummary ? 'Candidate Summary' : 'Formatted Resume';
   const cleanRef = normalizeDocRef(params.docRef);
-  try {
-    await updateDoc(doc(db, 'candidates', params.candidateId), {
-      [fieldKey]: cleanRef,
-      updatedAt: serverTimestamp(),
-    });
-    await logActivity({
-      ownerId: params.ownerId,
-      entityType: 'Candidate',
-      entityId: params.candidateId,
-      entityName: params.candidateName,
-      actionType: 'Document Uploaded',
-      summary: cleanRef.fileName
-        ? `Uploaded ${label} PDF "${cleanRef.fileName}" for ${params.candidateName}`
-        : `Cleared ${label} PDF for ${params.candidateName}`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `candidates/${params.candidateId}`);
+  const existingAttachments = normalizeAttachments(params.candidate.attachments).filter(
+    (att) => att.label !== attachmentLabel
+  );
+
+  let nextAttachments = existingAttachments;
+  if (cleanRef.fileName) {
+    nextAttachments = [
+      ...existingAttachments,
+      {
+        id: generateRecordId('att'),
+        label: attachmentLabel,
+        fileName: cleanRef.fileName,
+        url: cleanRef.url,
+        mimeType: params.mimeType || 'application/pdf',
+        sizeBytes: cleanRef.sizeBytes,
+        uploadedAt: cleanRef.uploadedAt || new Date().toISOString(),
+      },
+    ].slice(0, 20);
   }
+
+  const nextFormattedGenerated = isSummary
+    ? params.candidate.formattedResumeGenerated
+    : cleanRef.fileName
+      ? Boolean(params.systemGenerated || params.candidate.formattedResumeGenerated)
+      : false;
+
+  const nextSummaryGenerated = isSummary
+    ? cleanRef.fileName
+      ? Boolean(params.systemGenerated || params.candidate.candidateSummaryGenerated)
+      : false
+    : params.candidate.candidateSummaryGenerated;
+
+  const nextType = await updateCandidateAttachmentsAndFlags({
+    ownerId: params.ownerId,
+    candidate: params.candidate,
+    attachments: nextAttachments,
+    formattedResumeGenerated: nextFormattedGenerated,
+    candidateSummaryGenerated: nextSummaryGenerated,
+    formattedResumeDoc: isSummary ? params.candidate.formattedResumeDoc : cleanRef,
+    candidateSummaryDoc: isSummary ? cleanRef : params.candidate.candidateSummaryDoc,
+    activitySummary: cleanRef.fileName
+      ? `${params.systemGenerated ? 'Generated' : 'Uploaded'} ${slotTitle} "${cleanRef.fileName}" (${attachmentLabel}) for ${params.candidate.fullName}`
+      : `Cleared ${slotTitle} & "${attachmentLabel}" attachment for ${params.candidate.fullName}`,
+  });
+
+  return { candidateType: nextType, attachments: nextAttachments };
 }
 
 export async function deleteCandidateRecord(candidateId: string): Promise<void> {
@@ -395,7 +636,7 @@ export async function deleteCandidateRecord(candidateId: string): Promise<void> 
 
 export type JobInput = Omit<Job, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>;
 
-function buildSanitizedJobPayload(ownerId: string, data: JobInput) {
+export function buildSanitizedJobPayload(ownerId: string, data: JobInput) {
   return {
     ownerId,
     title: clamp(data.title, FIELD_LIMITS.titleMax) || 'Untitled Role',
@@ -403,7 +644,7 @@ function buildSanitizedJobPayload(ownerId: string, data: JobInput) {
     clientId: clamp(data.clientId, FIELD_LIMITS.idMax),
     clientName: clamp(data.clientName, FIELD_LIMITS.nameMax) || 'Client Account',
     department: clamp(data.department, 80),
-    location: clamp(data.location, FIELD_LIMITS.locationMax),
+    location: clamp(data.location, 120),
     employmentType: data.employmentType || 'Full-Time',
     compensationRange: clamp(data.compensationRange, 80),
     feePercentage: Math.max(0, Math.min(100, Number(data.feePercentage) || 0)),
@@ -472,7 +713,7 @@ export async function deleteJobRecord(jobId: string): Promise<void> {
 
 export type ClientInput = Omit<Client, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>;
 
-function buildSanitizedClientPayload(ownerId: string, data: ClientInput) {
+export function buildSanitizedClientPayload(ownerId: string, data: ClientInput) {
   return {
     ownerId,
     companyName: clamp(data.companyName, FIELD_LIMITS.companyMax) || 'Unnamed Account',
@@ -480,7 +721,7 @@ function buildSanitizedClientPayload(ownerId: string, data: ClientInput) {
     pipelineStage: data.pipelineStage || 'New Lead',
     industry: clamp(data.industry, 100),
     website: clamp(data.website, 250),
-    location: clamp(data.location, FIELD_LIMITS.locationMax),
+    location: clamp(data.location, 120),
     primaryContactName: clamp(data.primaryContactName, FIELD_LIMITS.nameMax),
     primaryContactTitle: clamp(data.primaryContactTitle, FIELD_LIMITS.nameMax),
     primaryContactEmail: clamp(data.primaryContactEmail, FIELD_LIMITS.emailMax),
@@ -501,6 +742,25 @@ export async function createClientRecord(ownerId: string, data: ClientInput): Pr
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    if (payload.primaryContactName) {
+      const contactId = generateRecordId('cnt');
+      await setDoc(doc(db, 'contacts', contactId), {
+        ownerId,
+        clientId,
+        clientName: clamp(payload.companyName, 140),
+        fullName: clamp(payload.primaryContactName, 120),
+        jobTitle: clamp(payload.primaryContactTitle, 120),
+        department: '',
+        email: clamp(payload.primaryContactEmail, 160),
+        phone: clamp(payload.primaryContactPhone, 40),
+        mobilePhone: '',
+        linkedinUrl: '',
+        isPrimary: true,
+        notes: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     await logActivity({
       ownerId,
       entityType: 'Client',
@@ -559,11 +819,206 @@ export async function updateClientStage(params: {
   }
 }
 
-export async function deleteClientRecord(clientId: string): Promise<void> {
+export async function deleteClientRecord(clientId: string, ownerId?: string): Promise<void> {
   try {
+    const contactQuery = ownerId
+      ? query(
+          collection(db, 'contacts'),
+          where('ownerId', '==', ownerId),
+          where('clientId', '==', clientId),
+          limit(200)
+        )
+      : query(collection(db, 'contacts'), where('clientId', '==', clientId), limit(200));
+    const linkedContacts = await getDocs(contactQuery);
+    if (!linkedContacts.empty) {
+      const batch = writeBatch(db);
+      for (const cDoc of linkedContacts.docs) {
+        batch.delete(cDoc.ref);
+      }
+      batch.delete(doc(db, 'clients', clientId));
+      await batch.commit();
+      return;
+    }
     await deleteDoc(doc(db, 'clients', clientId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `clients/${clientId}`);
+  }
+}
+
+// ==========================================
+// Contacts (Strictly linked to Client/Company)
+// ==========================================
+export type ContactInput = Omit<Contact, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>;
+
+export function buildSanitizedContactPayload(ownerId: string, data: ContactInput) {
+  const clientId = clamp(data.clientId, FIELD_LIMITS.idMax);
+  if (!clientId) {
+    throw new Error('A contact must always be associated with a client/company.');
+  }
+  return {
+    ownerId,
+    clientId,
+    clientName: clamp(data.clientName, FIELD_LIMITS.companyMax) || 'Client Account',
+    fullName: clamp(data.fullName, FIELD_LIMITS.nameMax) || 'Unnamed Contact',
+    jobTitle: clamp(data.jobTitle, 120),
+    department: clamp(data.department, 80),
+    email: clamp(data.email, FIELD_LIMITS.emailMax),
+    phone: clamp(data.phone, FIELD_LIMITS.phoneMax),
+    mobilePhone: clamp(data.mobilePhone, FIELD_LIMITS.phoneMax),
+    linkedinUrl: clamp(data.linkedinUrl, FIELD_LIMITS.urlMax),
+    isPrimary: Boolean(data.isPrimary),
+    notes: clamp(data.notes, 2000),
+  };
+}
+
+export async function createContactRecord(ownerId: string, data: ContactInput): Promise<string> {
+  const contactId = generateRecordId('cnt');
+  const payload = buildSanitizedContactPayload(ownerId, data);
+  try {
+    await setDoc(doc(db, 'contacts', contactId), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    if (payload.isPrimary) {
+      await updateDoc(doc(db, 'clients', payload.clientId), {
+        primaryContactName: payload.fullName,
+        primaryContactTitle: payload.jobTitle,
+        primaryContactEmail: payload.email,
+        primaryContactPhone: payload.phone || payload.mobilePhone,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await logActivity({
+      ownerId,
+      entityType: 'Contact',
+      entityId: contactId,
+      entityName: payload.fullName,
+      actionType: 'Contact Added',
+      summary: `Added contact ${payload.fullName} linked to ${payload.clientName}`,
+    });
+    return contactId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `contacts/${contactId}`);
+  }
+}
+
+export async function updateContactRecord(
+  ownerId: string,
+  contactId: string,
+  data: ContactInput
+): Promise<void> {
+  const payload = buildSanitizedContactPayload(ownerId, data);
+  const { ownerId: _ignoreOwner, ...updatable } = payload;
+  try {
+    await updateDoc(doc(db, 'contacts', contactId), {
+      ...updatable,
+      updatedAt: serverTimestamp(),
+    });
+    if (payload.isPrimary) {
+      await updateDoc(doc(db, 'clients', payload.clientId), {
+        primaryContactName: payload.fullName,
+        primaryContactTitle: payload.jobTitle,
+        primaryContactEmail: payload.email,
+        primaryContactPhone: payload.phone || payload.mobilePhone,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `contacts/${contactId}`);
+  }
+}
+
+export async function deleteContactRecord(contactId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'contacts', contactId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `contacts/${contactId}`);
+  }
+}
+
+// ==========================================
+// Clear All Database Content
+// ==========================================
+const ALL_DATABASE_COLLECTIONS = [
+  'activities',
+  'submissions',
+  'contacts',
+  'jobs',
+  'candidates',
+  'clients',
+  'emailTemplates',
+  'documentTemplates',
+] as const;
+
+export async function clearAllDatabaseContent(
+  ownerId: string,
+  userEmail?: string | null
+): Promise<{ deletedCount: number }> {
+  let deletedCount = 0;
+  const isAdminAccount = userEmail === 'expertism76@gmail.com';
+
+  for (const colName of ALL_DATABASE_COLLECTIONS) {
+    while (true) {
+      const q = isAdminAccount
+        ? query(collection(db, colName), limit(400))
+        : query(collection(db, colName), where('ownerId', '==', ownerId), limit(400));
+      let snap;
+      try {
+        snap = await getDocs(q);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, colName);
+      }
+      if (snap.empty) break;
+
+      const batch = writeBatch(db);
+      for (const docSnap of snap.docs) {
+        batch.delete(docSnap.ref);
+        deletedCount += 1;
+      }
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, colName);
+      }
+    }
+  }
+
+  // Clear server-stored candidate PDFs if any exist
+  try {
+    const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+    if (idToken) {
+      await fetch('/api/workspace/uploads', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+    }
+  } catch {
+    // Non-fatal if uploads dir did not exist
+  }
+
+  return { deletedCount };
+}
+
+export async function ensureInitialDatabaseClearOnce(
+  ownerId: string,
+  userEmail?: string | null
+): Promise<boolean> {
+  const metaRef = doc(db, 'workspaceMeta', ownerId);
+  try {
+    const snap = await getDoc(metaRef);
+    if (snap.exists() && snap.data()?.cleared20261209 === true) {
+      return false;
+    }
+    await clearAllDatabaseContent(ownerId, userEmail);
+    await setDoc(metaRef, {
+      ownerId,
+      cleared20261209: true,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `workspaceMeta/${ownerId}`);
   }
 }
 
@@ -694,6 +1149,398 @@ export async function ensureDefaultEmailTemplates(ownerId: string): Promise<void
 }
 
 // ==========================================
+// Document Templates & Content Design
+// ==========================================
+export type DocumentTemplateInput = Omit<
+  DocumentTemplate,
+  'id' | 'ownerId' | 'createdAt' | 'updatedAt'
+>;
+
+export const DEFAULT_DOCUMENT_SECTION_TITLES: DocumentSectionTitles = {
+  recruiter_notes: 'Expertism Screening Assessment',
+  summary: 'Executive Summary',
+  skills: 'Core Skills & Competencies',
+  experience: 'Professional Experience',
+  education: 'Education & Qualifications',
+  certifications: 'Certifications & Languages',
+};
+
+export const DEFAULT_DOCUMENT_TEMPLATES: DocumentTemplateInput[] = [
+  {
+    name: 'Expertism Executive (Formal CV)',
+    description: 'Clean executive layout for active client Live Job submissions.',
+    documentType: 'formatted_resume',
+    isDefault: true,
+    layoutStyle: 'executive',
+    accentColor: '#1D4ED8',
+    fontFamily: 'sans',
+    headerAlignment: 'left',
+    sectionHeadingStyle: 'underline',
+    density: 'standard',
+    skillsLayout: 'inline_dots',
+    agencyBrandName: 'Expertism',
+    agencySubtitle: 'Executive Search Dossier',
+    footerText: 'Prepared confidentially by Expertism Recruitment',
+    confidentialityClause:
+      'Confidential client presentation prepared exclusively for authorised hiring decision-makers. Direct candidate engagement outside Expertism terms is prohibited.',
+    includeAgencyHeader: true,
+    includeFooter: true,
+    includeContactDetails: true,
+    includeLocation: true,
+    includeIdAndCitizenship: true,
+    includeSalaryAndNotice: true,
+    useAnonymizedWorkHistory: false,
+    includeSummarySection: true,
+    includeSkillsSection: true,
+    includeExperienceSection: true,
+    includeEducation: true,
+    includeCertificationsSection: true,
+    includeRecruiterNotes: false,
+    sectionOrder: [...DOCUMENT_SECTION_IDS],
+    sectionTitles: { ...DEFAULT_DOCUMENT_SECTION_TITLES },
+  },
+  {
+    name: 'Discreet Lead Brief (Speculative)',
+    description: 'Anonymized candidate summary stripping names, contacts, and employers for Lead outreach.',
+    documentType: 'candidate_summary',
+    isDefault: true,
+    layoutStyle: 'modern_split',
+    accentColor: '#0F172A',
+    fontFamily: 'sans',
+    headerAlignment: 'left',
+    sectionHeadingStyle: 'shaded_bar',
+    density: 'standard',
+    skillsLayout: 'columns',
+    agencyBrandName: 'Expertism',
+    agencySubtitle: 'Speculative Talent Brief · Redacted',
+    footerText: 'Speculative Candidate Summary · Full identity released upon agreed terms',
+    confidentialityClause:
+      'Candidate identity, direct contact channels, and employer names are redacted to protect privacy during speculative introductions.',
+    includeAgencyHeader: true,
+    includeFooter: true,
+    includeContactDetails: false,
+    includeLocation: true,
+    includeIdAndCitizenship: true,
+    includeSalaryAndNotice: true,
+    useAnonymizedWorkHistory: true,
+    includeSummarySection: true,
+    includeSkillsSection: true,
+    includeExperienceSection: true,
+    includeEducation: true,
+    includeCertificationsSection: true,
+    includeRecruiterNotes: true,
+    sectionOrder: [
+      'summary',
+      'skills',
+      'experience',
+      'recruiter_notes',
+      'education',
+      'certifications',
+    ],
+    sectionTitles: {
+      recruiter_notes: 'Consultant Screening Notes',
+      summary: 'Speculative Candidate Overview',
+      skills: 'Technical & Domain Competencies',
+      experience: 'Anonymized Sector Experience',
+      education: 'Academic Credentials',
+      certifications: 'Certifications & Languages',
+    },
+  },
+  {
+    name: 'Classic Partner Dossier (Serif)',
+    description: 'Traditional centered header and editorial serif typography for senior mandates.',
+    documentType: 'formatted_resume',
+    isDefault: false,
+    layoutStyle: 'classic',
+    accentColor: '#334155',
+    fontFamily: 'serif',
+    headerAlignment: 'center',
+    sectionHeadingStyle: 'underline',
+    density: 'spacious',
+    skillsLayout: 'inline_dots',
+    agencyBrandName: 'Expertism Executive Search',
+    agencySubtitle: 'Senior & Leadership Appointment',
+    footerText: 'Expertism Executive Search · Strictly Private & Confidential',
+    confidentialityClause:
+      'This dossier contains confidential career and compensation information verified by Expertism for shortlist review.',
+    includeAgencyHeader: true,
+    includeFooter: true,
+    includeContactDetails: true,
+    includeLocation: true,
+    includeIdAndCitizenship: true,
+    includeSalaryAndNotice: true,
+    useAnonymizedWorkHistory: false,
+    includeSummarySection: true,
+    includeSkillsSection: true,
+    includeExperienceSection: true,
+    includeEducation: true,
+    includeCertificationsSection: true,
+    includeRecruiterNotes: true,
+    sectionOrder: [...DOCUMENT_SECTION_IDS],
+    sectionTitles: { ...DEFAULT_DOCUMENT_SECTION_TITLES },
+  },
+  {
+    name: 'Compact Contractor Snapshot',
+    description: 'Single-glance contractor availability, Rand rate, and core technical stack brief.',
+    documentType: 'candidate_summary',
+    isDefault: false,
+    layoutStyle: 'compact_brief',
+    accentColor: '#047857',
+    fontFamily: 'editorial',
+    headerAlignment: 'left',
+    sectionHeadingStyle: 'minimal_caps',
+    density: 'compact',
+    skillsLayout: 'columns',
+    agencyBrandName: 'Expertism Contracting',
+    agencySubtitle: 'Contractor Availability Brief',
+    footerText: 'Expertism Contracting · Immediate & Short-Notice Technical Talent',
+    confidentialityClause:
+      'Presented exclusively on a speculative basis; rates quoted reflect current SA contractor remuneration benchmarks.',
+    includeAgencyHeader: true,
+    includeFooter: true,
+    includeContactDetails: false,
+    includeLocation: true,
+    includeIdAndCitizenship: true,
+    includeSalaryAndNotice: true,
+    useAnonymizedWorkHistory: true,
+    includeSummarySection: true,
+    includeSkillsSection: true,
+    includeExperienceSection: true,
+    includeEducation: false,
+    includeCertificationsSection: true,
+    includeRecruiterNotes: true,
+    sectionOrder: [
+      'skills',
+      'summary',
+      'experience',
+      'recruiter_notes',
+      'certifications',
+      'education',
+    ],
+    sectionTitles: {
+      recruiter_notes: 'Engagement & Rate Notes',
+      summary: 'Contractor Capability Brief',
+      skills: 'Core Technical Stack',
+      experience: 'Delivery Track Record (Anonymized)',
+      education: 'Qualifications',
+      certifications: 'Certifications & Languages',
+    },
+  },
+];
+
+function sanitizeHexColor(raw: unknown, fallback = '#1D4ED8'): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  return /^#[0-9A-Fa-f]{6}$/.test(trimmed) ? trimmed.toUpperCase() : fallback;
+}
+
+function sanitizeSectionOrder(raw: unknown): DocumentSectionId[] {
+  const valid = new Set<DocumentSectionId>(DOCUMENT_SECTION_IDS);
+  const seen = new Set<DocumentSectionId>();
+  const out: DocumentSectionId[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string' && valid.has(item as DocumentSectionId)) {
+        const id = item as DocumentSectionId;
+        if (!seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      }
+    }
+  }
+  for (const id of DOCUMENT_SECTION_IDS) {
+    if (!seen.has(id)) out.push(id);
+  }
+  return out;
+}
+
+function sanitizeSectionTitles(raw: unknown): DocumentSectionTitles {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    recruiter_notes:
+      clamp(typeof obj.recruiter_notes === 'string' ? obj.recruiter_notes : '', 80) ||
+      DEFAULT_DOCUMENT_SECTION_TITLES.recruiter_notes,
+    summary:
+      clamp(typeof obj.summary === 'string' ? obj.summary : '', 80) ||
+      DEFAULT_DOCUMENT_SECTION_TITLES.summary,
+    skills:
+      clamp(typeof obj.skills === 'string' ? obj.skills : '', 80) ||
+      DEFAULT_DOCUMENT_SECTION_TITLES.skills,
+    experience:
+      clamp(typeof obj.experience === 'string' ? obj.experience : '', 80) ||
+      DEFAULT_DOCUMENT_SECTION_TITLES.experience,
+    education:
+      clamp(typeof obj.education === 'string' ? obj.education : '', 80) ||
+      DEFAULT_DOCUMENT_SECTION_TITLES.education,
+    certifications:
+      clamp(typeof obj.certifications === 'string' ? obj.certifications : '', 80) ||
+      DEFAULT_DOCUMENT_SECTION_TITLES.certifications,
+  };
+}
+
+export function normalizeDocumentTemplateRecord(
+  id: string,
+  raw: Record<string, unknown>
+): DocumentTemplate {
+  const layoutStyle: DocumentLayoutStyle =
+    raw.layoutStyle === 'classic' ||
+    raw.layoutStyle === 'modern_split' ||
+    raw.layoutStyle === 'compact_brief'
+      ? raw.layoutStyle
+      : 'executive';
+  const fontFamily: DocumentFontFamily =
+    raw.fontFamily === 'serif' || raw.fontFamily === 'editorial' ? raw.fontFamily : 'sans';
+  const headerAlignment: DocumentHeaderAlignment =
+    raw.headerAlignment === 'center' ? 'center' : 'left';
+  const sectionHeadingStyle: DocumentHeadingStyle =
+    raw.sectionHeadingStyle === 'shaded_bar' || raw.sectionHeadingStyle === 'minimal_caps'
+      ? raw.sectionHeadingStyle
+      : 'underline';
+  const density: DocumentDensity =
+    raw.density === 'compact' || raw.density === 'spacious' ? raw.density : 'standard';
+  const skillsLayout: DocumentSkillsLayout =
+    raw.skillsLayout === 'columns' ? 'columns' : 'inline_dots';
+  const documentType: CandidateDocumentSlot =
+    raw.documentType === 'candidate_summary' ? 'candidate_summary' : 'formatted_resume';
+
+  return {
+    id,
+    ownerId: typeof raw.ownerId === 'string' ? raw.ownerId : '',
+    name: clamp(typeof raw.name === 'string' ? raw.name : '', 120) || 'Custom Template',
+    description: clamp(typeof raw.description === 'string' ? raw.description : '', 240),
+    documentType,
+    isDefault: Boolean(raw.isDefault),
+    layoutStyle,
+    accentColor: sanitizeHexColor(raw.accentColor),
+    fontFamily,
+    headerAlignment,
+    sectionHeadingStyle,
+    density,
+    skillsLayout,
+    agencyBrandName: clamp(
+      typeof raw.agencyBrandName === 'string' ? raw.agencyBrandName : 'Expertism',
+      120
+    ),
+    agencySubtitle: clamp(
+      typeof raw.agencySubtitle === 'string' ? raw.agencySubtitle : '',
+      160
+    ),
+    footerText: clamp(typeof raw.footerText === 'string' ? raw.footerText : '', 240),
+    confidentialityClause: clamp(
+      typeof raw.confidentialityClause === 'string' ? raw.confidentialityClause : '',
+      600
+    ),
+    includeAgencyHeader: raw.includeAgencyHeader !== false,
+    includeFooter: raw.includeFooter !== false,
+    includeContactDetails: Boolean(raw.includeContactDetails),
+    includeLocation: raw.includeLocation !== false,
+    includeIdAndCitizenship: raw.includeIdAndCitizenship !== false,
+    includeSalaryAndNotice: raw.includeSalaryAndNotice !== false,
+    useAnonymizedWorkHistory: Boolean(raw.useAnonymizedWorkHistory),
+    includeSummarySection: raw.includeSummarySection !== false,
+    includeSkillsSection: raw.includeSkillsSection !== false,
+    includeExperienceSection: raw.includeExperienceSection !== false,
+    includeEducation: raw.includeEducation !== false,
+    includeCertificationsSection: raw.includeCertificationsSection !== false,
+    includeRecruiterNotes: Boolean(raw.includeRecruiterNotes),
+    sectionOrder: sanitizeSectionOrder(raw.sectionOrder),
+    sectionTitles: sanitizeSectionTitles(raw.sectionTitles),
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+  };
+}
+
+export function buildSanitizedDocumentTemplatePayload(
+  ownerId: string,
+  data: DocumentTemplateInput
+) {
+  const normalized = normalizeDocumentTemplateRecord('draft', {
+    ...data,
+    ownerId,
+  });
+  const { id: _id, createdAt: _c, updatedAt: _u, ...rest } = normalized;
+  return rest;
+}
+
+export async function createDocumentTemplate(
+  ownerId: string,
+  data: DocumentTemplateInput
+): Promise<string> {
+  const templateId = generateRecordId('dtpl');
+  const payload = buildSanitizedDocumentTemplatePayload(ownerId, data);
+  try {
+    await setDoc(doc(db, 'documentTemplates', templateId), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await logActivity({
+      ownerId,
+      entityType: 'Candidate',
+      entityId: templateId,
+      entityName: payload.name,
+      actionType: 'Document Template Saved',
+      summary: `Created document design template "${payload.name}"`,
+    });
+    return templateId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `documentTemplates/${templateId}`);
+  }
+}
+
+export async function updateDocumentTemplate(
+  ownerId: string,
+  templateId: string,
+  data: DocumentTemplateInput
+): Promise<void> {
+  const payload = buildSanitizedDocumentTemplatePayload(ownerId, data);
+  const { ownerId: _ignoreOwner, ...updatable } = payload;
+  try {
+    await updateDoc(doc(db, 'documentTemplates', templateId), {
+      ...updatable,
+      updatedAt: serverTimestamp(),
+    });
+    await logActivity({
+      ownerId,
+      entityType: 'Candidate',
+      entityId: templateId,
+      entityName: payload.name,
+      actionType: 'Document Template Saved',
+      summary: `Updated document design template "${payload.name}"`,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `documentTemplates/${templateId}`);
+  }
+}
+
+export async function deleteDocumentTemplate(templateId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'documentTemplates', templateId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `documentTemplates/${templateId}`);
+  }
+}
+
+export async function ensureDefaultDocumentTemplates(ownerId: string): Promise<void> {
+  const batch = writeBatch(db);
+  for (const tpl of DEFAULT_DOCUMENT_TEMPLATES) {
+    const id = generateRecordId('dtpl');
+    const payload = buildSanitizedDocumentTemplatePayload(ownerId, tpl);
+    batch.set(doc(db, 'documentTemplates', id), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'documentTemplates');
+  }
+}
+
+// ==========================================
 // Candidate Submissions (Single or Multi-Select)
 // ==========================================
 export interface CandidateSubmissionItem {
@@ -712,6 +1559,15 @@ export async function submitCandidatesToJob(params: {
   emailTemplateId: string;
   items: CandidateSubmissionItem[];
 }): Promise<string[]> {
+  for (const item of params.items) {
+    const evalResult = evaluateCandidateQualification(item.candidate);
+    if (item.candidate.candidateType !== 'Qualified' || !evalResult.allQualified) {
+      throw new Error(
+        `Submission locked for ${item.candidate.fullName}: ${SUBMISSION_LOCK_TOOLTIP}`
+      );
+    }
+  }
+
   const batch = writeBatch(db);
   const submissionIds: string[] = [];
 
@@ -979,12 +1835,17 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     certifications: ['CKA (Certified Kubernetes Administrator)'],
     languages: ['English', 'isiZulu'],
     sourceFileName: 'Sipho_Ndlovu_CV.pdf',
-    stage: 'Submitted',
+    stage: 'Screening',
     assignedJobId: job1,
     assignedClientName: 'Aegis Payments SA',
     recruiterNotes: 'Strong architecture fit for Aegis Payments; 30 days notice confirmed.',
     formattedResumeDoc: { ...EMPTY_DOC_REF },
     candidateSummaryDoc: { ...EMPTY_DOC_REF },
+    candidateType: 'Unqualified',
+    cvParsed: true,
+    formattedResumeGenerated: false,
+    candidateSummaryGenerated: false,
+    attachments: [],
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -1046,6 +1907,11 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     recruiterNotes: 'Strong speculative candidate to pitch to Kestrel BioCompute.',
     formattedResumeDoc: { ...EMPTY_DOC_REF },
     candidateSummaryDoc: { ...EMPTY_DOC_REF },
+    candidateType: 'Unqualified',
+    cvParsed: true,
+    formattedResumeGenerated: false,
+    candidateSummaryGenerated: false,
+    attachments: [],
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -1106,36 +1972,18 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     recruiterNotes: 'Contractor billing R850/hr, SA Critical Skills work visa valid through 2028.',
     formattedResumeDoc: { ...EMPTY_DOC_REF },
     candidateSummaryDoc: { ...EMPTY_DOC_REF },
+    candidateType: 'Unqualified',
+    cvParsed: true,
+    formattedResumeGenerated: false,
+    candidateSummaryGenerated: false,
+    attachments: [],
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
 
-  // Commit 4: Sample submission + activity (after jobs and candidates exist)
+  // Commit 4: Initial workspace activity (submissions require Qualified candidates)
   const batch4 = writeBatch(db);
-  const sub1 = generateRecordId('sub');
   const act1 = generateRecordId('act');
-
-  batch4.set(doc(db, 'submissions', sub1), {
-    ownerId,
-    jobId: job1,
-    jobTitle: 'Senior Distributed Systems Engineer',
-    jobType: 'Live Job',
-    clientId: cli1,
-    clientName: 'Aegis Payments SA',
-    candidateId: cand1,
-    candidateName: 'Sipho Ndlovu',
-    candidateNumber: 'EXP-10421',
-    recipientEmail: 'thabo@aegispayments.example.co.za',
-    emailTemplateId: 'default-live',
-    emailSubject: 'Candidate Submission: Sipho Ndlovu (EXP-10421) for Senior Distributed Systems Engineer',
-    emailBody: 'Hi Thabo, Please find attached the Formatted Resume for Sipho Ndlovu (EXP-10421).',
-    attachedDocType: 'formatted_resume',
-    attachedDocName: 'Sipho_Ndlovu_Formatted_Resume.pdf',
-    attachedDocUrl: '',
-    status: 'Submitted',
-    submittedAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
 
   batch4.set(doc(db, 'activities', act1), {
     ownerId,

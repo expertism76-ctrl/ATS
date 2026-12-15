@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   signInWithPopup,
   signOut,
@@ -14,10 +14,12 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowRight,
+  BookUser,
   Briefcase,
   Building2,
   CheckCircle2,
   Database,
+  Download,
   FileText,
   LayoutDashboard,
   LogOut,
@@ -25,6 +27,8 @@ import {
   Menu,
   Plus,
   Search,
+  Send,
+  Trash2,
   Upload,
   UserCheck,
   Users,
@@ -32,13 +36,24 @@ import {
 } from 'lucide-react';
 import { auth, db, googleProvider, handleFirestoreError, OperationType, testConnection } from './firebase';
 import {
+  backfillCandidateQualificationFields,
+  clearAllDatabaseContent,
+  ensureInitialDatabaseClearOnce,
   normalizeCandidateRecord,
+  normalizeContactRecord,
+  normalizeDocumentTemplateRecord,
   normalizeJobRecord,
   seedSampleAgencyData,
   updateCandidateStage,
   updateClientStage,
   updateJobStatus,
 } from './services/firestoreService';
+import { SUBMISSION_LOCK_TOOLTIP } from './utils/candidateQualification';
+import {
+  BUNDLED_TALENT_HUB_EXPORT_URL,
+  extractPostMessagePayload,
+  isAllowedExporterOrigin,
+} from './utils/talentHubImport';
 import {
   CANDIDATE_STAGES,
   type Activity,
@@ -47,6 +62,8 @@ import {
   type CandidateStage,
   type Client,
   type ClientRelationshipType,
+  type Contact,
+  type DocumentTemplate,
   type EmailTemplate,
   type Job,
   type JobStatus,
@@ -56,12 +73,19 @@ import {
 import { CvUploadModal } from './components/CvUploadModal';
 import { CandidateDrawer } from './components/CandidateDrawer';
 import { ClientModal } from './components/ClientModal';
+import { ContactModal } from './components/ContactModal';
 import { JobModal } from './components/JobModal';
 import { JobWorkspaceDrawer } from './components/JobWorkspaceDrawer';
 import { EmailTemplatesModal } from './components/EmailTemplatesModal';
+import { QualificationChecklistBanner } from './components/QualificationChecklistBanner';
 import { ResumeStudio } from './components/ResumeStudio';
+import { SubmitCandidatesModal } from './components/SubmitCandidatesModal';
+import {
+  TalentHubImportModal,
+  type IncomingPostMessageTransfer,
+} from './components/TalentHubImportModal';
 
-type WorkspaceTab = 'overview' | 'candidates' | 'jobs' | 'clients' | 'resume';
+type WorkspaceTab = 'overview' | 'candidates' | 'jobs' | 'clients' | 'contacts' | 'resume';
 
 function toMillis(ts: unknown): number {
   if (!ts) return 0;
@@ -135,11 +159,16 @@ export default function App() {
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
+  const [contacts, setContacts] = useState<Contact[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [emailTemplates, setEmailTemplates] = useState<EmailTemplate[]>([]);
+  const [documentTemplates, setDocumentTemplates] = useState<DocumentTemplate[]>([]);
   const [activities, setActivities] = useState<Activity[]>([]);
   const [dataLoading, setDataLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
+  const [clearingDb, setClearingDb] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [clearStatusMessage, setClearStatusMessage] = useState<string | null>(null);
 
   // Search & Filter State
   const [candidateSearch, setCandidateSearch] = useState('');
@@ -153,6 +182,9 @@ export default function App() {
   const [clientSearch, setClientSearch] = useState('');
   const [clientTypeFilter, setClientTypeFilter] = useState<'All' | ClientRelationshipType>('All');
 
+  const [contactSearch, setContactSearch] = useState('');
+  const [contactClientFilter, setContactClientFilter] = useState<string>('All');
+
   const [resumeCandidateId, setResumeCandidateId] = useState<string>('');
   const [resumeDocType, setResumeDocType] = useState<CandidateDocumentSlot>('formatted_resume');
 
@@ -163,9 +195,58 @@ export default function App() {
     client: Client | null;
     defaultType?: ClientRelationshipType;
   } | null>(null);
+  const [editingContact, setEditingContact] = useState<{
+    contact: Contact | null;
+    defaultClientId?: string;
+  } | null>(null);
   const [editingJob, setEditingJob] = useState<{ job: Job | null; defaultClientId?: string } | null>(null);
   const [workspaceJobId, setWorkspaceJobId] = useState<string | null>(null);
+  const [candidatePendingJobSelect, setCandidatePendingJobSelect] = useState<Candidate | null>(null);
+  const [jobPickSearch, setJobPickSearch] = useState('');
+  const [directSubmission, setDirectSubmission] = useState<{
+    job: Job;
+    candidates: Candidate[];
+  } | null>(null);
   const [showEmailTemplatesModal, setShowEmailTemplatesModal] = useState(false);
+  const [showTalentHubImportModal, setShowTalentHubImportModal] = useState(false);
+  const [talentHubInitialAssetUrl, setTalentHubInitialAssetUrl] = useState<string | null>(null);
+  const [exportBannerDismissed, setExportBannerDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('expertism_dismiss_2026_12_08_export') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [incomingPostMessage, setIncomingPostMessage] =
+    useState<IncomingPostMessageTransfer | null>(null);
+  const [blockedPostMessageNotice, setBlockedPostMessageNotice] = useState<string | null>(null);
+  const backfilledIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const handlePostMessage = (event: MessageEvent) => {
+      const envelope = extractPostMessagePayload(event.data);
+      if (!envelope.validEnvelope) return;
+
+      if (!isAllowedExporterOrigin(event.origin)) {
+        setBlockedPostMessageNotice(
+          `Blocked EXPERTISM_EXPORT_PAYLOAD from untrusted origin: ${event.origin || 'unknown'}`
+        );
+        return;
+      }
+
+      setBlockedPostMessageNotice(null);
+      setIncomingPostMessage({
+        id: Date.now(),
+        origin: event.origin,
+        receivedAt: new Date().toLocaleTimeString('en-ZA'),
+        rawPayload: envelope.payload,
+      });
+      setShowTalentHubImportModal(true);
+    };
+
+    window.addEventListener('message', handlePostMessage);
+    return () => window.removeEventListener('message', handlePostMessage);
+  }, []);
 
   useEffect(() => {
     testConnection();
@@ -176,8 +257,10 @@ export default function App() {
         setCandidates([]);
         setJobs([]);
         setClients([]);
+        setContacts([]);
         setSubmissions([]);
         setEmailTemplates([]);
+        setDocumentTemplates([]);
         setActivities([]);
         setDataLoading(false);
       }
@@ -186,6 +269,25 @@ export default function App() {
   }, []);
 
   const uid = user?.uid;
+
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const didClear = await ensureInitialDatabaseClearOnce(uid, user?.email);
+        if (didClear && !cancelled) {
+          setClearStatusMessage('Cleared previous database records. Your workspace is clean.');
+          setTimeout(() => setClearStatusMessage(null), 5000);
+        }
+      } catch {
+        // Handled cleanly inside firestoreService
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, uid, user?.email]);
 
   useEffect(() => {
     if (!authReady || !uid) return;
@@ -202,7 +304,18 @@ export default function App() {
       query(collection(db, 'candidates'), where('ownerId', '==', uid), limit(100)),
       (snap) => {
         const rows = snap.docs
-          .map((d) => normalizeCandidateRecord(d.id, d.data() as Record<string, unknown>))
+          .map((d) => {
+            const raw = d.data() as Record<string, unknown>;
+            const normalized = normalizeCandidateRecord(d.id, raw);
+            if (
+              (!('candidateType' in raw) || !Array.isArray(raw.attachments)) &&
+              !backfilledIdsRef.current.has(d.id)
+            ) {
+              backfilledIdsRef.current.add(d.id);
+              void backfillCandidateQualificationFields(normalized);
+            }
+            return normalized;
+          })
           .sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt));
         setCandidates(rows);
         markLoaded('c');
@@ -256,6 +369,28 @@ export default function App() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'emailTemplates')
     );
 
+    const unsubDocTemplates = onSnapshot(
+      query(collection(db, 'documentTemplates'), where('ownerId', '==', uid), limit(30)),
+      (snap) => {
+        const rows = snap.docs
+          .map((d) => normalizeDocumentTemplateRecord(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name));
+        setDocumentTemplates(rows);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'documentTemplates')
+    );
+
+    const unsubContacts = onSnapshot(
+      query(collection(db, 'contacts'), where('ownerId', '==', uid), limit(100)),
+      (snap) => {
+        const rows = snap.docs
+          .map((d) => normalizeContactRecord(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => a.fullName.localeCompare(b.fullName));
+        setContacts(rows);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'contacts')
+    );
+
     const unsubActivities = onSnapshot(
       query(collection(db, 'activities'), where('ownerId', '==', uid), limit(30)),
       (snap) => {
@@ -271,8 +406,10 @@ export default function App() {
       unsubCandidates();
       unsubJobs();
       unsubClients();
+      unsubContacts();
       unsubSubmissions();
       unsubTemplates();
+      unsubDocTemplates();
       unsubActivities();
     };
   }, [authReady, uid]);
@@ -300,6 +437,25 @@ export default function App() {
       await seedSampleAgencyData(uid);
     } finally {
       setSeeding(false);
+    }
+  };
+
+  const handleClearAllDatabase = async () => {
+    if (!uid) return;
+    setClearingDb(true);
+    try {
+      const { deletedCount } = await clearAllDatabaseContent(uid, user?.email);
+      setConfirmClearAll(false);
+      setWorkspaceJobId(null);
+      setEditingCandidate(undefined);
+      setEditingClient(null);
+      setEditingContact(null);
+      setEditingJob(null);
+      setResumeCandidateId('');
+      setClearStatusMessage(`Cleared ${deletedCount} database record(s).`);
+      setTimeout(() => setClearStatusMessage(null), 5000);
+    } finally {
+      setClearingDb(false);
     }
   };
 
@@ -377,6 +533,25 @@ export default function App() {
     });
   }, [clients, clientSearch, clientTypeFilter]);
 
+  const filteredContacts = useMemo(() => {
+    const q = contactSearch.trim().toLowerCase();
+    return contacts.filter((cnt) => {
+      if (contactClientFilter !== 'All' && cnt.clientId !== contactClientFilter) return false;
+      if (!q) return true;
+      const linkedClient = clients.find((c) => c.id === cnt.clientId);
+      const companyLabel = linkedClient?.companyName || cnt.clientName;
+      return (
+        cnt.fullName.toLowerCase().includes(q) ||
+        companyLabel.toLowerCase().includes(q) ||
+        cnt.jobTitle.toLowerCase().includes(q) ||
+        cnt.department.toLowerCase().includes(q) ||
+        cnt.email.toLowerCase().includes(q) ||
+        cnt.phone.toLowerCase().includes(q) ||
+        cnt.mobilePhone.toLowerCase().includes(q)
+      );
+    });
+  }, [contacts, clients, contactSearch, contactClientFilter]);
+
   // Metrics
   const activeCandidatesCount = candidates.filter((c) => c.stage !== 'Archived').length;
   const openJobsCount = jobs.filter((j) => ['Open', 'Interviewing', 'Offer Pending'].includes(j.status)).length;
@@ -397,7 +572,30 @@ export default function App() {
   }, [clients]);
 
   const isEmptyWorkspace =
-    !dataLoading && candidates.length === 0 && jobs.length === 0 && clients.length === 0;
+    !dataLoading &&
+    candidates.length === 0 &&
+    jobs.length === 0 &&
+    clients.length === 0 &&
+    contacts.length === 0;
+
+  const hasBundledCapeTownExport = useMemo(
+    () => clients.some((c) => c.id === 'placements24' || c.companyName === 'Placements24'),
+    [clients]
+  );
+
+  const openBundledTalentHubExport = () => {
+    setTalentHubInitialAssetUrl(BUNDLED_TALENT_HUB_EXPORT_URL);
+    setShowTalentHubImportModal(true);
+  };
+
+  const dismissExportBanner = () => {
+    setExportBannerDismissed(true);
+    try {
+      localStorage.setItem('expertism_dismiss_2026_12_08_export', '1');
+    } catch {
+      // Ignore storage failures
+    }
+  };
 
   if (!authReady) {
     return (
@@ -456,6 +654,7 @@ export default function App() {
     { id: 'candidates', label: 'Candidates', icon: Users, count: activeCandidatesCount },
     { id: 'jobs', label: 'Jobs & Matching', icon: Briefcase, count: openJobsCount },
     { id: 'clients', label: 'Clients & Leads', icon: Building2, count: clients.length },
+    { id: 'contacts', label: 'Contacts', icon: BookUser, count: contacts.length },
     { id: 'resume', label: 'Document Studio', icon: FileText },
   ];
 
@@ -537,6 +736,51 @@ export default function App() {
           </div>
           <button
             type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              setShowTalentHubImportModal(true);
+            }}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Import Talent Hub
+          </button>
+          {!confirmClearAll ? (
+            <button
+              type="button"
+              onClick={() => setConfirmClearAll(true)}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-600 hover:text-red-700 border border-slate-200 rounded-lg hover:bg-red-50 transition-colors whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Clear All Database
+            </button>
+          ) : (
+            <div className="p-2.5 rounded-lg border border-red-200 bg-red-50/70 space-y-2">
+              <p className="text-[11px] font-medium text-red-900">
+                Delete all clients, contacts, jobs, candidates &amp; templates?
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={clearingDb}
+                  onClick={handleClearAllDatabase}
+                  className="flex-1 px-2.5 py-1 text-[11px] font-medium text-white bg-red-600 hover:bg-red-700 rounded disabled:opacity-50 whitespace-nowrap"
+                >
+                  {clearingDb ? 'Clearing...' : 'Confirm Clear'}
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingDb}
+                  onClick={() => setConfirmClearAll(false)}
+                  className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 rounded hover:bg-white whitespace-nowrap"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+          <button
+            type="button"
             onClick={handleSignOut}
             className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
           >
@@ -576,6 +820,16 @@ export default function App() {
                 Add Client / Lead
               </button>
             )}
+            {activeTab === 'contacts' && (
+              <button
+                type="button"
+                onClick={() => setEditingContact({ contact: null })}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Add Contact
+              </button>
+            )}
             {activeTab === 'jobs' && (
               <>
                 <button
@@ -608,6 +862,14 @@ export default function App() {
             )}
             <button
               type="button"
+              onClick={() => setShowTalentHubImportModal(true)}
+              className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Import from Talent Hub
+            </button>
+            <button
+              type="button"
               onClick={() => setShowCvUploadModal(true)}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
             >
@@ -618,6 +880,19 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto space-y-6">
+          {clearStatusMessage && (
+            <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 text-xs no-print">
+              <span className="font-medium">{clearStatusMessage}</span>
+              <button
+                type="button"
+                onClick={() => setClearStatusMessage(null)}
+                aria-label="Dismiss status message"
+                className="text-emerald-700 hover:text-emerald-950"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           {isEmptyWorkspace && activeTab !== 'resume' && (
             <section className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-4 no-print">
               <div className="space-y-1">
@@ -625,7 +900,7 @@ export default function App() {
                   Initialize your Expertism recruitment workspace
                 </h2>
                 <p className="text-sm text-slate-600 max-w-2xl">
-                  Upload a candidate CV to parse full profile & anonymized summaries, add a hiring client or lead, or load the South African sample agency dataset.
+                  Upload a candidate CV to parse full profile & anonymized summaries, import an existing Talent Hub export, or load the South African sample agency dataset.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -640,6 +915,25 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={openBundledTalentHubExport}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Load Exported Leads (16 Leads · 33 Jobs)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTalentHubInitialAssetUrl(null);
+                    setShowTalentHubImportModal(true);
+                  }}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Import from Talent Hub
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowCvUploadModal(true)}
                   className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
@@ -649,6 +943,40 @@ export default function App() {
               </div>
             </section>
           )}
+
+          {!isEmptyWorkspace &&
+            !dataLoading &&
+            !hasBundledCapeTownExport &&
+            !exportBannerDismissed &&
+            (activeTab === 'overview' || activeTab === 'clients' || activeTab === 'jobs') && (
+              <section className="bg-white border border-blue-200 rounded-xl px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-slate-900">
+                    Talent Hub Export Ready: SA · DevSecOps Engineer +6 roles · Cape Town
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Includes 16 client leads with target decision-maker seats and 33 active Adzuna vacancy leads.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={openBundledTalentHubExport}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Preview &amp; Import Export
+                  </button>
+                  <button
+                    type="button"
+                    onClick={dismissExportBanner}
+                    className="px-2.5 py-2 text-xs font-medium text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </section>
+            )}
 
           {/* OVERVIEW TAB */}
           {activeTab === 'overview' && (
@@ -676,12 +1004,12 @@ export default function App() {
                 </div>
 
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <p className="text-xs font-medium text-slate-500">Customers & Leads</p>
+                  <p className="text-xs font-medium text-slate-500">Customers, Leads &amp; Contacts</p>
                   <p className="mt-2 text-2xl font-bold text-slate-900 font-mono-tabular">
                     {dataLoading ? '—' : `${activeCustomersCount} / ${activeLeads.length}`}
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Active customers · prospective leads
+                    Active customers · prospective leads · {contacts.length} contacts
                   </p>
                 </div>
 
@@ -930,104 +1258,135 @@ export default function App() {
                             cand.currentSalary > 0
                               ? `${formatRandCurrency(cand.currentSalary)} ${cand.salaryFrequency}`
                               : '';
+                          const isQualified = cand.candidateType === 'Qualified';
                           return (
-                            <tr key={cand.id} className="hover:bg-slate-50/80 transition-colors">
-                              <td className="py-2.5 px-4">
-                                <button
-                                  type="button"
-                                  onClick={() => setEditingCandidate(cand)}
-                                  className="text-left group"
-                                >
-                                  <div className="font-semibold text-slate-900 group-hover:text-blue-700">
-                                    {cand.fullName}{' '}
-                                    <span className="font-mono-tabular font-normal text-xs text-slate-500">
-                                      · {cand.candidateNumber}
-                                    </span>
-                                  </div>
-                                  <div className="text-xs text-slate-500 truncate max-w-[240px]">
-                                    {[cand.email, cand.whatsappPhone].filter(Boolean).join(' · ') || 'No contact info'}
-                                  </div>
-                                </button>
-                              </td>
-                              <td className="py-2.5 px-4">
-                                <div className="text-slate-900 text-xs font-medium truncate max-w-[220px]">
-                                  {cand.currentTitle || '—'}
-                                </div>
-                                <div className="text-xs text-slate-500 font-mono-tabular">
-                                  {[cand.city || cand.location, cand.noticePeriod, salaryTxt]
-                                    .filter(Boolean)
-                                    .join(' · ') || '—'}
-                                </div>
-                              </td>
-                              <td className="py-2.5 px-4">
-                                <div className="text-xs text-slate-700 max-w-[230px] truncate">
-                                  {cand.skills.length > 0 ? cand.skills.slice(0, 4).join(' · ') : '—'}
-                                </div>
-                                <div className="text-[11px] text-slate-500 font-mono-tabular mt-0.5">
-                                  Resume PDF: {cand.formattedResumeDoc?.fileName ? 'Ready' : 'None'} · Summary PDF:{' '}
-                                  {cand.candidateSummaryDoc?.fileName ? 'Ready' : 'None'}
-                                </div>
-                              </td>
-                              <td className="py-2.5 px-4">
-                                {linkedJob ? (
-                                  <div>
-                                    <div className="text-xs font-medium text-slate-900 truncate max-w-[180px]">
-                                      {linkedJob.title}
-                                    </div>
-                                    <div className="text-[11px] text-slate-500">
-                                      {linkedJob.clientName}
-                                      {subCount > 0 ? ` · ${subCount} submit(s)` : ''}
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <span className="text-xs text-slate-500">
-                                    {subCount > 0 ? `${subCount} submission(s)` : 'Talent Pool'}
-                                  </span>
-                                )}
-                              </td>
-                              <td className="py-2.5 px-4">
-                                <select
-                                  aria-label={`Stage for ${cand.fullName}`}
-                                  value={cand.stage}
-                                  onChange={(e) =>
-                                    updateCandidateStage({
-                                      ownerId: uid!,
-                                      candidateId: cand.id,
-                                      candidateName: cand.fullName,
-                                      stage: e.target.value as CandidateStage,
-                                      assignedJobId: cand.assignedJobId,
-                                      assignedClientName: cand.assignedClientName,
-                                    })
-                                  }
-                                  className={`text-xs font-medium bg-transparent border border-slate-200 rounded-md px-2 py-1 focus:outline-none focus:ring-2 focus:ring-blue-600/20 ${STAGE_TEXT_COLORS[cand.stage]}`}
-                                >
-                                  {CANDIDATE_STAGES.map((st) => (
-                                    <option key={st} value={st} className="text-slate-900">
-                                      {st}
-                                    </option>
-                                  ))}
-                                </select>
-                              </td>
-                              <td className="py-2.5 px-4 text-right">
-                                <div className="inline-flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => openResumeForCandidate(cand.id, 'formatted_resume')}
-                                    className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
-                                  >
-                                    Documents
-                                  </button>
-                                  <span className="text-slate-300" aria-hidden="true">·</span>
+                            <React.Fragment key={cand.id}>
+                              <tr className="bg-slate-50/70">
+                                <td colSpan={6} className="px-4 pt-2.5 pb-1 border-t border-slate-200">
+                                  <QualificationChecklistBanner
+                                    candidate={cand}
+                                    compact
+                                    onStepClick={() => setEditingCandidate(cand)}
+                                  />
+                                </td>
+                              </tr>
+                              <tr className="hover:bg-slate-50/80 transition-colors">
+                                <td className="py-2.5 px-4">
                                   <button
                                     type="button"
                                     onClick={() => setEditingCandidate(cand)}
-                                    className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                                    className="text-left group"
                                   >
-                                    Profile
+                                    <div className="font-semibold text-slate-900 group-hover:text-blue-700">
+                                      {cand.fullName}{' '}
+                                      <span className="font-mono-tabular font-normal text-xs text-slate-500">
+                                        · {cand.candidateNumber}
+                                      </span>
+                                    </div>
+                                    <div className="text-xs text-slate-500 truncate max-w-[240px]">
+                                      {[cand.email, cand.whatsappPhone].filter(Boolean).join(' · ') || 'No contact info'}
+                                    </div>
                                   </button>
-                                </div>
-                              </td>
-                            </tr>
+                                </td>
+                                <td className="py-2.5 px-4">
+                                  <div className="text-slate-900 text-xs font-medium truncate max-w-[220px]">
+                                    {cand.currentTitle || '—'}
+                                  </div>
+                                  <div className="text-xs text-slate-500 font-mono-tabular">
+                                    {[cand.city || cand.location, cand.noticePeriod, salaryTxt]
+                                      .filter(Boolean)
+                                      .join(' · ') || '—'}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-4">
+                                  <div className="text-xs text-slate-700 max-w-[230px] truncate">
+                                    {cand.skills.length > 0 ? cand.skills.slice(0, 4).join(' · ') : '—'}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 font-mono-tabular mt-0.5">
+                                    Resume PDF: {cand.formattedResumeDoc?.fileName ? 'Ready' : 'None'} · Summary PDF:{' '}
+                                    {cand.candidateSummaryDoc?.fileName ? 'Ready' : 'None'}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-4">
+                                  {linkedJob ? (
+                                    <div>
+                                      <div className="text-xs font-medium text-slate-900 truncate max-w-[180px]">
+                                        {linkedJob.title}
+                                      </div>
+                                      <div className="text-[11px] text-slate-500">
+                                        {linkedJob.clientName}
+                                        {subCount > 0 ? ` · ${subCount} submit(s)` : ''}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <span className="text-xs text-slate-500">
+                                      {subCount > 0 ? `${subCount} submission(s)` : 'Talent Pool'}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-4">
+                                  <select
+                                    aria-label={`Stage for ${cand.fullName}`}
+                                    value={cand.stage}
+                                    onChange={(e) =>
+                                      updateCandidateStage({
+                                        ownerId: uid!,
+                                        candidateId: cand.id,
+                                        candidateName: cand.fullName,
+                                        stage: e.target.value as CandidateStage,
+                                        assignedJobId: cand.assignedJobId,
+                                        assignedClientName: cand.assignedClientName,
+                                      })
+                                    }
+                                    className={`text-xs font-medium bg-transparent border border-slate-200 rounded-md px-2 py-1 focus:outline-none focus:ring-2 focus:ring-blue-600/20 ${STAGE_TEXT_COLORS[cand.stage]}`}
+                                  >
+                                    {CANDIDATE_STAGES.map((st) => (
+                                      <option key={st} value={st} className="text-slate-900">
+                                        {st}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </td>
+                                <td className="py-2.5 px-4 text-right">
+                                  <div className="inline-flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={!isQualified}
+                                      title={
+                                        isQualified
+                                          ? 'Submit qualified candidate to client or lead'
+                                          : SUBMISSION_LOCK_TOOLTIP
+                                      }
+                                      onClick={() => {
+                                        if (isQualified) {
+                                          setJobPickSearch('');
+                                          setCandidatePendingJobSelect(cand);
+                                        }
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed whitespace-nowrap"
+                                    >
+                                      <Send className="w-3 h-3" />
+                                      Submit to Client/Lead
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openResumeForCandidate(cand.id, 'formatted_resume')}
+                                      className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                                    >
+                                      Documents
+                                    </button>
+                                    <span className="text-slate-300" aria-hidden="true">·</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingCandidate(cand)}
+                                      className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                                    >
+                                      Profile
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            </React.Fragment>
                           );
                         })}
                       </tbody>
@@ -1047,60 +1406,88 @@ export default function App() {
                           <span className="text-xs font-mono-tabular text-slate-500">{colItems.length}</span>
                         </div>
                         <div className="space-y-2">
-                          {colItems.map((cand) => (
-                            <div
-                              key={cand.id}
-                              className="bg-white border border-slate-200 rounded-lg p-3 space-y-2"
-                            >
-                              <button
-                                type="button"
-                                onClick={() => setEditingCandidate(cand)}
-                                className="text-left w-full"
+                          {colItems.map((cand) => {
+                            const isQualified = cand.candidateType === 'Qualified';
+                            return (
+                              <div
+                                key={cand.id}
+                                className="bg-white border border-slate-200 rounded-lg p-3 space-y-2"
                               >
-                                <p className="text-xs font-semibold text-slate-900 hover:text-blue-700 truncate">
-                                  {cand.fullName}
-                                </p>
-                                <p className="text-[11px] text-slate-500 truncate">
-                                  {cand.candidateNumber} · {cand.currentTitle || 'Candidate'}
-                                </p>
-                              </button>
-                              {cand.assignedClientName && (
-                                <p className="text-[11px] text-slate-600 truncate">
-                                  Client: {cand.assignedClientName}
-                                </p>
-                              )}
-                              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100">
-                                <select
-                                  aria-label={`Move ${cand.fullName}`}
-                                  value={cand.stage}
-                                  onChange={(e) =>
-                                    updateCandidateStage({
-                                      ownerId: uid!,
-                                      candidateId: cand.id,
-                                      candidateName: cand.fullName,
-                                      stage: e.target.value as CandidateStage,
-                                      assignedJobId: cand.assignedJobId,
-                                      assignedClientName: cand.assignedClientName,
-                                    })
-                                  }
-                                  className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5 max-w-[115px]"
-                                >
-                                  {CANDIDATE_STAGES.map((st) => (
-                                    <option key={st} value={st}>
-                                      {st}
-                                    </option>
-                                  ))}
-                                </select>
+                                <QualificationChecklistBanner
+                                  candidate={cand}
+                                  compact
+                                  onStepClick={() => setEditingCandidate(cand)}
+                                />
                                 <button
                                   type="button"
-                                  onClick={() => openResumeForCandidate(cand.id, 'formatted_resume')}
-                                  className="text-[11px] font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                                  onClick={() => setEditingCandidate(cand)}
+                                  className="text-left w-full"
                                 >
-                                  Docs
+                                  <p className="text-xs font-semibold text-slate-900 hover:text-blue-700 truncate">
+                                    {cand.fullName}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    {cand.candidateNumber} · {cand.currentTitle || 'Candidate'}
+                                  </p>
                                 </button>
+                                {cand.assignedClientName && (
+                                  <p className="text-[11px] text-slate-600 truncate">
+                                    Client: {cand.assignedClientName}
+                                  </p>
+                                )}
+                                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100">
+                                  <select
+                                    aria-label={`Move ${cand.fullName}`}
+                                    value={cand.stage}
+                                    onChange={(e) =>
+                                      updateCandidateStage({
+                                        ownerId: uid!,
+                                        candidateId: cand.id,
+                                        candidateName: cand.fullName,
+                                        stage: e.target.value as CandidateStage,
+                                        assignedJobId: cand.assignedJobId,
+                                        assignedClientName: cand.assignedClientName,
+                                      })
+                                    }
+                                    className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5 max-w-[105px]"
+                                  >
+                                    {CANDIDATE_STAGES.map((st) => (
+                                      <option key={st} value={st}>
+                                        {st}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={!isQualified}
+                                      title={
+                                        isQualified
+                                          ? 'Submit qualified candidate to client or lead'
+                                          : SUBMISSION_LOCK_TOOLTIP
+                                      }
+                                      onClick={() => {
+                                        if (isQualified) {
+                                          setJobPickSearch('');
+                                          setCandidatePendingJobSelect(cand);
+                                        }
+                                      }}
+                                      className="text-[11px] font-medium text-blue-700 hover:text-blue-800 disabled:text-slate-400 disabled:cursor-not-allowed whitespace-nowrap"
+                                    >
+                                      Submit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openResumeForCandidate(cand.id, 'formatted_resume')}
+                                      className="text-[11px] font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                                    >
+                                      Docs
+                                    </button>
+                                  </div>
+                                </div>
                               </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                           {colItems.length === 0 && (
                             <p className="text-[11px] text-slate-400 text-center py-4">Empty</p>
                           )}
@@ -1353,6 +1740,7 @@ export default function App() {
                       <tbody className="divide-y divide-slate-100 text-sm">
                         {filteredClients.map((acc) => {
                           const clientJobCount = jobs.filter((j) => j.clientId === acc.id).length;
+                          const clientContactCount = contacts.filter((cnt) => cnt.clientId === acc.id).length;
                           return (
                             <tr key={acc.id} className="hover:bg-slate-50/80 transition-colors">
                               <td className="py-3 px-4">
@@ -1365,7 +1753,14 @@ export default function App() {
                                     {acc.companyName}
                                   </div>
                                   <div className="text-xs text-slate-500">
-                                    {[acc.industry, acc.location, clientJobCount > 0 ? `${clientJobCount} jobs` : '']
+                                    {[
+                                      acc.industry,
+                                      acc.location,
+                                      clientJobCount > 0 ? `${clientJobCount} jobs` : '',
+                                      clientContactCount > 0
+                                        ? `${clientContactCount} contact${clientContactCount > 1 ? 's' : ''}`
+                                        : '',
+                                    ]
                                       .filter(Boolean)
                                       .join(' · ') || '—'}
                                   </div>
@@ -1427,6 +1822,13 @@ export default function App() {
                                   )}
                                   <button
                                     type="button"
+                                    onClick={() => setEditingContact({ contact: null, defaultClientId: acc.id })}
+                                    className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                                  >
+                                    + Contact
+                                  </button>
+                                  <button
+                                    type="button"
                                     onClick={() => setEditingJob({ job: null, defaultClientId: acc.id })}
                                     className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
                                   >
@@ -1452,12 +1854,179 @@ export default function App() {
             </div>
           )}
 
+          {/* CONTACTS TAB */}
+          {activeTab === 'contacts' && (
+            <div className="space-y-4">
+              <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="relative flex-1 max-w-sm">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={contactSearch}
+                    onChange={(e) => setContactSearch(e.target.value)}
+                    placeholder="Search contact name, company, title, email, phone..."
+                    className="w-full pl-9 pr-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+
+                <div className="flex items-center gap-2.5">
+                  <select
+                    aria-label="Filter contacts by company"
+                    value={contactClientFilter}
+                    onChange={(e) => setContactClientFilter(e.target.value)}
+                    className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
+                  >
+                    <option value="All">All Companies ({contacts.length})</option>
+                    {[...clients]
+                      .sort((a, b) => a.companyName.localeCompare(b.companyName))
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.companyName}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+
+              {clients.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+                  <p className="text-sm font-semibold text-slate-900">
+                    Add a Client or Company before creating contacts
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Every contact in Expertism must always be associated with an existing client or company account.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setEditingClient({ client: null, defaultType: 'Lead' })}
+                    className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Client / Lead
+                  </button>
+                </div>
+              ) : filteredContacts.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+                  <p className="text-sm font-semibold text-slate-900">No contacts found</p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Add stakeholder contacts linked directly to your CRM customers and leads.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingContact({
+                        contact: null,
+                        defaultClientId:
+                          contactClientFilter !== 'All' ? contactClientFilter : undefined,
+                      })
+                    }
+                    className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Contact
+                  </button>
+                </div>
+              ) : (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-medium text-slate-500">
+                          <th className="py-2.5 px-4">Contact Name</th>
+                          <th className="py-2.5 px-4">Associated Client / Company</th>
+                          <th className="py-2.5 px-4">Title &amp; Department</th>
+                          <th className="py-2.5 px-4">Email &amp; Phone</th>
+                          <th className="py-2.5 px-4 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-sm">
+                        {filteredContacts.map((cnt) => {
+                          const linkedClient = clients.find((c) => c.id === cnt.clientId) || null;
+                          const companyDisplay = linkedClient?.companyName || cnt.clientName;
+                          return (
+                            <tr key={cnt.id} className="hover:bg-slate-50/80 transition-colors">
+                              <td className="py-3 px-4">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingContact({ contact: cnt })}
+                                  className="text-left group"
+                                >
+                                  <div className="font-semibold text-slate-900 group-hover:text-blue-700">
+                                    {cnt.fullName}
+                                    {cnt.isPrimary ? (
+                                      <span className="ml-1.5 text-xs font-semibold text-blue-700">
+                                        · Primary
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  {cnt.notes && (
+                                    <div className="text-xs text-slate-500 truncate max-w-[240px]">
+                                      {cnt.notes}
+                                    </div>
+                                  )}
+                                </button>
+                              </td>
+                              <td className="py-3 px-4">
+                                {linkedClient ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingClient({ client: linkedClient })}
+                                    className="text-left group"
+                                  >
+                                    <div className="text-xs font-semibold text-slate-900 group-hover:text-blue-700">
+                                      {companyDisplay}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500">
+                                      {linkedClient.relationshipType} · {linkedClient.pipelineStage}
+                                    </div>
+                                  </button>
+                                ) : (
+                                  <div className="text-xs font-medium text-slate-700">
+                                    {companyDisplay}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 px-4">
+                                <div className="text-xs font-medium text-slate-900">
+                                  {cnt.jobTitle || '—'}
+                                </div>
+                                <div className="text-xs text-slate-500">{cnt.department || '—'}</div>
+                              </td>
+                              <td className="py-3 px-4">
+                                <div className="text-xs text-slate-900 truncate max-w-[220px]">
+                                  {cnt.email || '—'}
+                                </div>
+                                <div className="text-xs text-slate-500 font-mono-tabular">
+                                  {[cnt.phone, cnt.mobilePhone].filter(Boolean).join(' · ') || '—'}
+                                </div>
+                              </td>
+                              <td className="py-3 px-4 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingContact({ contact: cnt })}
+                                  className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                                >
+                                  Edit
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* DOCUMENT STUDIO TAB */}
           {activeTab === 'resume' && (
             <ResumeStudio
               ownerId={uid!}
               candidates={candidates}
               jobs={jobs}
+              documentTemplates={documentTemplates}
               selectedCandidateId={resumeCandidateId}
               initialDocType={resumeDocType}
               onSelectCandidate={(id) => setResumeCandidateId(id)}
@@ -1491,6 +2060,12 @@ export default function App() {
           submissions={submissions}
           onClose={() => setEditingCandidate(undefined)}
           onOpenResumeStudio={(id, docType) => openResumeForCandidate(id, docType)}
+          onSubmitToClient={(cand) => {
+            if (cand.candidateType !== 'Qualified') return;
+            setEditingCandidate(undefined);
+            setJobPickSearch('');
+            setCandidatePendingJobSelect(cand);
+          }}
         />
       )}
 
@@ -1498,8 +2073,31 @@ export default function App() {
         <ClientModal
           ownerId={uid!}
           client={editingClient.client}
+          contacts={contacts}
           defaultRelationship={editingClient.defaultType}
           onClose={() => setEditingClient(null)}
+          onAddContactForClient={(clientId) => {
+            setEditingClient(null);
+            setEditingContact({ contact: null, defaultClientId: clientId });
+          }}
+          onEditContact={(cnt) => {
+            setEditingClient(null);
+            setEditingContact({ contact: cnt });
+          }}
+        />
+      )}
+
+      {editingContact && (
+        <ContactModal
+          ownerId={uid!}
+          contact={editingContact.contact}
+          clients={clients}
+          defaultClientId={editingContact.defaultClientId}
+          onClose={() => setEditingContact(null)}
+          onCreateCompanyFirst={() => {
+            setEditingContact(null);
+            setEditingClient({ client: null, defaultType: 'Lead' });
+          }}
         />
       )}
 
@@ -1518,6 +2116,7 @@ export default function App() {
           ownerId={uid!}
           job={workspaceJob}
           client={clients.find((c) => c.id === workspaceJob.clientId) || null}
+          contacts={contacts}
           candidates={candidates}
           submissions={submissions}
           emailTemplates={emailTemplates}
@@ -1530,11 +2129,153 @@ export default function App() {
         />
       )}
 
+      {candidatePendingJobSelect && (
+        <div className="fixed inset-0 z-[55] bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  Submit {candidatePendingJobSelect.fullName} to Client or Lead
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Select a Live Job or Lead requisition for this Qualified candidate record.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCandidatePendingJobSelect(null)}
+                aria-label="Close job selection modal"
+                className="p-2 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 border-b border-slate-100">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={jobPickSearch}
+                  onChange={(e) => setJobPickSearch(e.target.value)}
+                  placeholder="Search job title or client company..."
+                  className="w-full pl-9 pr-3 py-2 text-sm border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-2">
+              {(() => {
+                const q = jobPickSearch.trim().toLowerCase();
+                const openRoles = jobs.filter(
+                  (j) =>
+                    j.status !== 'Archived' &&
+                    (!q ||
+                      j.title.toLowerCase().includes(q) ||
+                      j.clientName.toLowerCase().includes(q) ||
+                      j.jobType.toLowerCase().includes(q))
+                );
+                if (openRoles.length === 0) {
+                  return (
+                    <div className="p-8 text-center border border-slate-200 rounded-xl bg-slate-50/70 space-y-3">
+                      <p className="text-sm font-medium text-slate-900">
+                        No active Live Jobs or Leads available
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Create a job requisition or lead first so you can record this client submission.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCandidatePendingJobSelect(null);
+                          setEditingJob({ job: null });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Create Job / Lead
+                      </button>
+                    </div>
+                  );
+                }
+                return openRoles.map((role) => (
+                  <button
+                    key={role.id}
+                    type="button"
+                    onClick={() => {
+                      const targetCand =
+                        candidates.find((c) => c.id === candidatePendingJobSelect.id) ||
+                        candidatePendingJobSelect;
+                      setCandidatePendingJobSelect(null);
+                      setDirectSubmission({ job: role, candidates: [targetCand] });
+                    }}
+                    className="w-full text-left p-3.5 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/40 transition-colors flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 truncate">
+                        {role.title}
+                      </div>
+                      <div className="text-xs text-slate-500 truncate">
+                        {role.clientName} · {role.jobType} · {role.status}
+                      </div>
+                    </div>
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 shrink-0 whitespace-nowrap">
+                      Select
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </span>
+                  </button>
+                ));
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {directSubmission && (
+        <SubmitCandidatesModal
+          ownerId={uid!}
+          job={directSubmission.job}
+          client={clients.find((c) => c.id === directSubmission.job.clientId) || null}
+          contacts={contacts}
+          candidates={directSubmission.candidates.map(
+            (sc) => candidates.find((c) => c.id === sc.id) || sc
+          )}
+          emailTemplates={emailTemplates}
+          onClose={() => setDirectSubmission(null)}
+          onSubmitted={() => {
+            setDirectSubmission(null);
+          }}
+        />
+      )}
+
       {showEmailTemplatesModal && (
         <EmailTemplatesModal
           ownerId={uid!}
           templates={emailTemplates}
           onClose={() => setShowEmailTemplatesModal(false)}
+        />
+      )}
+
+      {showTalentHubImportModal && (
+        <TalentHubImportModal
+          ownerId={uid!}
+          existing={{
+            clients,
+            jobs,
+            candidates,
+            submissions,
+            emailTemplates,
+          }}
+          incomingPostMessage={incomingPostMessage}
+          initialAssetUrl={talentHubInitialAssetUrl}
+          blockedPostMessageNotice={blockedPostMessageNotice}
+          onClearPostMessageNotice={() => setBlockedPostMessageNotice(null)}
+          onClose={() => {
+            setShowTalentHubImportModal(false);
+            setTalentHubInitialAssetUrl(null);
+            setIncomingPostMessage(null);
+            setBlockedPostMessageNotice(null);
+          }}
         />
       )}
     </div>

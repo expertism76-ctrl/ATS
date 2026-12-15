@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   FileText,
@@ -8,14 +8,27 @@ import {
   AlertCircle,
   ArrowRight,
   FileUp,
+  Files,
+  Play,
+  RotateCcw,
 } from 'lucide-react';
 import { auth } from '../firebase';
-import { createCandidateRecord, type CandidateInput } from '../services/firestoreService';
-import { parseApiJsonResponse } from '../utils/http';
+import {
+  createCandidateRecord,
+  updateCandidateAttachmentsAndFlags,
+  type CandidateInput,
+} from '../services/firestoreService';
+import {
+  ApiHttpError,
+  checkApiHealth,
+  parseApiJsonResponse,
+  waitForApiReady,
+} from '../utils/http';
 import {
   CANDIDATE_STAGES,
   EMPTY_DOC_REF,
   NOTICE_PERIOD_OPTIONS,
+  type CandidateAttachment,
   type CandidateStage,
   type Job,
   type NoticePeriodOption,
@@ -25,6 +38,7 @@ import {
 interface CvUploadModalProps {
   ownerId: string;
   jobs: Job[];
+  initialMode?: 'file' | 'paste' | 'batch';
   onClose: () => void;
   onCandidateSaved: (candidateId: string, openResumeStudio?: boolean) => void;
 }
@@ -70,6 +84,7 @@ interface ParseResponse {
   };
   candidateId?: string;
   savedToDatabase?: boolean;
+  attachments?: CandidateAttachment[];
   saveError?: string;
   extractedMeta?: {
     fileName: string;
@@ -80,25 +95,45 @@ interface ParseResponse {
   error?: string;
 }
 
+type BulkItemStatus = 'queued' | 'parsing' | 'saving' | 'done' | 'failed';
+
+interface BulkQueueItem {
+  id: string;
+  file: File;
+  status: BulkItemStatus;
+  candidateName?: string;
+  candidateId?: string;
+  error?: string;
+}
+
 export const CvUploadModal: React.FC<CvUploadModalProps> = ({
   ownerId,
   jobs,
+  initialMode = 'file',
   onClose,
   onCandidateSaved,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [mode, setMode] = useState<'file' | 'paste'>('file');
+  const batchInputRef = useRef<HTMLInputElement | null>(null);
+  const [mode, setMode] = useState<'file' | 'paste' | 'batch'>(initialMode);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [pastedText, setPastedText] = useState('');
   const [pastedFileName, setPastedFileName] = useState('Candidate_CV.txt');
+  const [bulkQueue, setBulkQueue] = useState<BulkQueueItem[]>([]);
+  const [isBulkRunning, setIsBulkRunning] = useState(false);
   const [assignedJobId, setAssignedJobId] = useState('');
   const [initialStage, setInitialStage] = useState<CandidateStage>('Sourced');
   const [autoSave, setAutoSave] = useState(true);
   const [dragActive, setDragActive] = useState(false);
 
   const [isParsing, setIsParsing] = useState(false);
+  const [parsePhase, setParsePhase] = useState<'waiting-server' | 'parsing' | 'saving' | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [apiStatus, setApiStatus] = useState<'checking' | 'ready' | 'starting' | 'error'>('checking');
+  const [apiStatusNote, setApiStatusNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorStatusCode, setErrorStatusCode] = useState<number | null>(null);
+  const [errorDetails, setErrorDetails] = useState<string | null>(null);
 
   const [parsedDraft, setParsedDraft] = useState<CandidateInput | null>(null);
   const [savedCandidateId, setSavedCandidateId] = useState<string | null>(null);
@@ -106,27 +141,354 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
 
   const MAX_CV_FILE_BYTES = 12 * 1024 * 1024;
 
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      setApiStatus('checking');
+      const immediate = await checkApiHealth(3500);
+      if (cancelled) return;
+      if (immediate?.ok) {
+        if (immediate.geminiConfigured === false) {
+          setApiStatus('error');
+          setApiStatusNote('Server is running, but GEMINI_API_KEY is not configured in Settings > Secrets.');
+        } else {
+          setApiStatus('ready');
+          setApiStatusNote(null);
+        }
+        return;
+      }
+
+      setApiStatus('starting');
+      setApiStatusNote('Waiting for backend CV parser to finish starting...');
+      try {
+        const readyHealth = await waitForApiReady({
+          maxWaitMs: 25000,
+          pollIntervalMs: 1200,
+          onWaiting: (attempt) => {
+            if (!cancelled) {
+              setApiStatus('starting');
+              setApiStatusNote(`Server is starting up — checking readiness (attempt ${attempt})...`);
+            }
+          },
+        });
+        if (cancelled) return;
+        if (readyHealth.geminiConfigured === false) {
+          setApiStatus('error');
+          setApiStatusNote('Server is running, but GEMINI_API_KEY is not configured in Settings > Secrets.');
+        } else {
+          setApiStatus('ready');
+          setApiStatusNote(null);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : 'Unable to reach backend API.';
+        console.error('[CV Modal Readiness Check Failed]', {
+          statusCode: err instanceof ApiHttpError ? err.statusCode : 503,
+          message: msg,
+        });
+        setApiStatus('error');
+        setApiStatusNote(msg);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleFileSelected = (file: File | null) => {
     if (!file) return;
     if (file.size > MAX_CV_FILE_BYTES) {
       setSelectedFile(null);
       setError('File exceeds the 12 MB limit. Please upload a smaller PDF, DOCX, TXT, or image.');
+      setErrorStatusCode(413);
       return;
     }
     setSelectedFile(file);
     setError(null);
+    setErrorStatusCode(null);
     setParsedDraft(null);
     setSavedCandidateId(null);
   };
 
+  const addFilesToBulkQueue = (filesList: FileList | File[] | null) => {
+    if (!filesList) return;
+    const files = Array.from(filesList);
+    if (files.length === 0) return;
+
+    setError(null);
+    setErrorStatusCode(null);
+
+    setBulkQueue((prev) => {
+      const next = [...prev];
+      for (const file of files) {
+        const alreadyExists = next.some(
+          (item) =>
+            item.file.name === file.name &&
+            item.file.size === file.size &&
+            item.file.lastModified === file.lastModified
+        );
+        if (alreadyExists) continue;
+
+        if (file.size > MAX_CV_FILE_BYTES) {
+          next.push({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            file,
+            status: 'failed',
+            error: 'Exceeds 12 MB limit.',
+          });
+        } else {
+          next.push({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            file,
+            status: 'queued',
+          });
+        }
+      }
+      return next;
+    });
+  };
+
+  const removeBulkItem = (id: string) => {
+    if (isBulkRunning) return;
+    setBulkQueue((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const retryFailedBulkItems = () => {
+    if (isBulkRunning) return;
+    setBulkQueue((prev) =>
+      prev.map((item) =>
+        item.status === 'failed' && item.file.size <= MAX_CV_FILE_BYTES
+          ? { ...item, status: 'queued', error: undefined }
+          : item
+      )
+    );
+  };
+
+  const sendParseRequest = async (idToken: string, assignedClientName: string): Promise<ParseResponse> => {
+    let res: Response;
+    if (mode === 'file' && selectedFile) {
+      const formData = new FormData();
+      formData.append('file', selectedFile);
+      formData.append('autoSave', String(autoSave));
+      formData.append('ownerId', ownerId);
+      formData.append('stage', initialStage);
+      formData.append('assignedJobId', assignedJobId);
+      formData.append('assignedClientName', assignedClientName);
+
+      res = await fetch('/api/cv/parse', {
+        method: 'POST',
+        headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+        body: formData,
+      });
+    } else {
+      res = await fetch('/api/cv/parse', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify({
+          textContent: pastedText,
+          fileName: pastedFileName || 'Pasted_CV.txt',
+          autoSave,
+          ownerId,
+          stage: initialStage,
+          assignedJobId,
+          assignedClientName,
+        }),
+      });
+    }
+
+    return parseApiJsonResponse<ParseResponse>(res, 'CV parsing failed');
+  };
+
+  const uploadOriginalCvAttachment = async (
+    idToken: string,
+    candId: string,
+    file: File,
+    draftPayload: CandidateInput
+  ) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('label', 'Original CV');
+    const attRes = await fetch(`/api/candidates/${candId}/attachments`, {
+      method: 'POST',
+      headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+      body: fd,
+    });
+    const attMeta = await parseApiJsonResponse<CandidateAttachment & { error?: string }>(
+      attRes,
+      'Failed to store Original CV attachment'
+    );
+    if (attMeta.error) throw new Error(attMeta.error);
+    await updateCandidateAttachmentsAndFlags({
+      ownerId,
+      candidate: {
+        id: candId,
+        ownerId,
+        ...draftPayload,
+      },
+      attachments: [attMeta],
+      cvParsed: true,
+      sourceFileName: draftPayload.sourceFileName || file.name,
+      activitySummary: `Saved "Original CV" attachment "${attMeta.fileName}"`,
+    });
+    return [attMeta];
+  };
+
+  const handleStartBulkUpload = async () => {
+    const queuedItems = bulkQueue.filter((item) => item.status === 'queued');
+    if (queuedItems.length === 0) {
+      setError('Select one or more CV files to parse in bulk.');
+      return;
+    }
+
+    setError(null);
+    setErrorStatusCode(null);
+    setErrorDetails(null);
+    setIsBulkRunning(true);
+
+    try {
+      const health = await waitForApiReady({
+        maxWaitMs: 22000,
+        pollIntervalMs: 1200,
+        onWaiting: (attempt) => {
+          setApiStatus('starting');
+          setApiStatusNote(`Server is starting up — waiting to start bulk CV parse (check ${attempt})...`);
+        },
+      });
+      setApiStatus('ready');
+      setApiStatusNote(null);
+
+      if (health.geminiConfigured === false) {
+        throw new ApiHttpError({
+          message: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.',
+          statusCode: 500,
+          stage: 'config',
+        });
+      }
+
+      const assignedJob = jobs.find((j) => j.id === assignedJobId);
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+
+      for (const item of queuedItems) {
+        setBulkQueue((prev) =>
+          prev.map((row) =>
+            row.id === item.id ? { ...row, status: 'parsing', error: undefined } : row
+          )
+        );
+
+        try {
+          const formData = new FormData();
+          formData.append('file', item.file);
+          formData.append('autoSave', 'false');
+          formData.append('ownerId', ownerId);
+          formData.append('stage', initialStage);
+          formData.append('assignedJobId', assignedJobId);
+          formData.append('assignedClientName', assignedJob?.clientName || '');
+
+          const res = await fetch('/api/cv/parse', {
+            method: 'POST',
+            headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+            body: formData,
+          });
+
+          const data = await parseApiJsonResponse<ParseResponse>(res, 'CV parsing failed');
+          if (data.error || !data.candidate) {
+            throw new Error(data.error || 'Could not extract candidate fields from CV.');
+          }
+
+          setBulkQueue((prev) =>
+            prev.map((row) =>
+              row.id === item.id
+                ? {
+                    ...row,
+                    status: 'saving',
+                    candidateName: data.candidate.fullName || item.file.name,
+                  }
+                : row
+            )
+          );
+
+          const draft: CandidateInput = {
+            ...data.candidate,
+            sourceFileName: data.extractedMeta?.fileName || item.file.name,
+            stage: initialStage,
+            assignedJobId,
+            assignedClientName: assignedJob?.clientName || '',
+            recruiterNotes: '',
+            formattedResumeDoc: { ...EMPTY_DOC_REF },
+            candidateSummaryDoc: { ...EMPTY_DOC_REF },
+            candidateType: 'Unqualified',
+            cvParsed: true,
+            formattedResumeGenerated: false,
+            candidateSummaryGenerated: false,
+            attachments: Array.isArray(data.attachments) ? data.attachments : [],
+          };
+
+          const newId =
+            data.savedToDatabase && data.candidateId
+              ? data.candidateId
+              : await createCandidateRecord(ownerId, draft);
+
+          try {
+            await uploadOriginalCvAttachment(idToken, newId, item.file, draft);
+          } catch {
+            // Non-fatal: candidate record is already saved in Firestore
+          }
+
+          setBulkQueue((prev) =>
+            prev.map((row) =>
+              row.id === item.id
+                ? {
+                    ...row,
+                    status: 'done',
+                    candidateName: draft.fullName || item.file.name,
+                    candidateId: newId,
+                  }
+                : row
+            )
+          );
+        } catch (itemErr) {
+          const msg = itemErr instanceof Error ? itemErr.message : 'Failed to parse or save CV.';
+          console.error('[Bulk CV Item Failed]', {
+            fileName: item.file.name,
+            errorMessage: msg,
+          });
+          setBulkQueue((prev) =>
+            prev.map((row) =>
+              row.id === item.id ? { ...row, status: 'failed', error: msg } : row
+            )
+          );
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bulk CV upload stopped early.';
+      setError(msg);
+      setErrorStatusCode(err instanceof ApiHttpError ? err.statusCode : 500);
+      setErrorDetails(err instanceof ApiHttpError ? err.details || null : null);
+    } finally {
+      setIsBulkRunning(false);
+    }
+  };
+
   const handleParseCv = async () => {
     setError(null);
+    setErrorStatusCode(null);
+    setErrorDetails(null);
+
     if (mode === 'file' && !selectedFile) {
       setError('Select a CV file (.pdf, .docx, .txt, or image) to parse.');
       return;
     }
     if (mode === 'file' && selectedFile && selectedFile.size > MAX_CV_FILE_BYTES) {
       setError('File exceeds the 12 MB limit. Please upload a smaller PDF, DOCX, TXT, or image.');
+      setErrorStatusCode(413);
       return;
     }
     if (mode === 'paste' && !pastedText.trim()) {
@@ -134,59 +496,75 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
       return;
     }
 
+    const targetFileName =
+      mode === 'file' ? selectedFile?.name || 'uploaded-cv' : pastedFileName || 'Pasted_CV.txt';
+
     setIsParsing(true);
+    setParsePhase('waiting-server');
     try {
-      const assignedJob = jobs.find((j) => j.id === assignedJobId);
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+      const health = await waitForApiReady({
+        maxWaitMs: 22000,
+        pollIntervalMs: 1200,
+        onWaiting: (attempt) => {
+          setApiStatus('starting');
+          setApiStatusNote(`Server is starting up — waiting to submit CV (check ${attempt})...`);
+        },
+      });
+      setApiStatus('ready');
+      setApiStatusNote(null);
 
-      let res: Response;
-      if (mode === 'file' && selectedFile) {
-        const formData = new FormData();
-        formData.append('file', selectedFile);
-        formData.append('autoSave', String(autoSave));
-        formData.append('ownerId', ownerId);
-        formData.append('stage', initialStage);
-        formData.append('assignedJobId', assignedJobId);
-        formData.append('assignedClientName', assignedJob?.clientName || '');
-
-        res = await fetch('/api/cv/parse', {
-          method: 'POST',
-          headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
-          body: formData,
-        });
-      } else {
-        res = await fetch('/api/cv/parse', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-          },
-          body: JSON.stringify({
-            textContent: pastedText,
-            fileName: pastedFileName || 'Pasted_CV.txt',
-            autoSave,
-            ownerId,
-            stage: initialStage,
-            assignedJobId,
-            assignedClientName: assignedJob?.clientName || '',
-          }),
+      if (health.geminiConfigured === false) {
+        throw new ApiHttpError({
+          message: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.',
+          statusCode: 500,
+          stage: 'config',
         });
       }
 
-      const data = await parseApiJsonResponse<ParseResponse>(res, 'CV parsing failed');
+      setParsePhase('parsing');
+      const assignedJob = jobs.find((j) => j.id === assignedJobId);
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+
+      let data: ParseResponse;
+      try {
+        data = await sendParseRequest(idToken, assignedJob?.clientName || '');
+      } catch (firstErr) {
+        if (firstErr instanceof ApiHttpError && firstErr.isServerStarting) {
+          setParsePhase('waiting-server');
+          setApiStatus('starting');
+          setApiStatusNote('Server restarted or warming up — waiting cleanly before retrying CV extraction...');
+          await waitForApiReady({ maxWaitMs: 22000, pollIntervalMs: 1200 });
+          setApiStatus('ready');
+          setApiStatusNote(null);
+          setParsePhase('parsing');
+          data = await sendParseRequest(idToken, assignedJob?.clientName || '');
+        } else {
+          throw firstErr;
+        }
+      }
+
       if (data.error) {
-        throw new Error(data.error);
+        throw new ApiHttpError({
+          message: data.error,
+          statusCode: 500,
+          stage: 'cv-parse',
+        });
       }
 
       const draft: CandidateInput = {
         ...data.candidate,
-        sourceFileName: data.extractedMeta?.fileName || selectedFile?.name || pastedFileName,
+        sourceFileName: data.extractedMeta?.fileName || targetFileName,
         stage: initialStage,
         assignedJobId,
         assignedClientName: assignedJob?.clientName || '',
         recruiterNotes: '',
         formattedResumeDoc: { ...EMPTY_DOC_REF },
         candidateSummaryDoc: { ...EMPTY_DOC_REF },
+        candidateType: 'Unqualified',
+        cvParsed: true,
+        formattedResumeGenerated: false,
+        candidateSummaryGenerated: false,
+        attachments: Array.isArray(data.attachments) ? data.attachments : [],
       };
 
       setParsedDraft(draft);
@@ -195,13 +573,41 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
       if (data.savedToDatabase && data.candidateId) {
         setSavedCandidateId(data.candidateId);
       } else if (autoSave) {
-        const newId = await createCandidateRecord(ownerId, draft);
-        setSavedCandidateId(newId);
+        setParsePhase('saving');
+        try {
+          const newId = await createCandidateRecord(ownerId, draft);
+          if (mode === 'file' && selectedFile) {
+            const savedAtts = await uploadOriginalCvAttachment(idToken, newId, selectedFile, draft);
+            setParsedDraft((prev) => (prev ? { ...prev, attachments: savedAtts } : prev));
+          }
+          setSavedCandidateId(newId);
+        } catch (dbErr) {
+          const dbMessage =
+            dbErr instanceof Error ? dbErr.message : 'Failed to save parsed candidate to database.';
+          setError(`CV parsed, but database auto-population failed: ${dbMessage}`);
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to parse CV.');
+      const statusCode = err instanceof ApiHttpError ? err.statusCode : 500;
+      const stage = err instanceof ApiHttpError ? err.stage || 'cv-parse' : 'cv-parse';
+      const details = err instanceof ApiHttpError ? err.details : undefined;
+      const message = err instanceof Error ? err.message : 'Unable to parse CV.';
+
+      console.error('[CV Parse Failed]', {
+        mode,
+        fileName: targetFileName,
+        statusCode,
+        stage,
+        errorMessage: message,
+        details,
+      });
+
+      setErrorStatusCode(statusCode);
+      setErrorDetails(details || null);
+      setError(message);
     } finally {
       setIsParsing(false);
+      setParsePhase(null);
     }
   };
 
@@ -209,19 +615,31 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
     if (!parsedDraft) return;
     setIsSaving(true);
     setError(null);
+    setErrorStatusCode(null);
     try {
       const normalizedSkills = skillsText
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const id = await createCandidateRecord(ownerId, {
+      const draftWithSkills: CandidateInput = {
         ...parsedDraft,
         skills: normalizedSkills,
-      });
+        cvParsed: true,
+      };
+      const id = await createCandidateRecord(ownerId, draftWithSkills);
+      if (mode === 'file' && selectedFile) {
+        try {
+          const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+          await uploadOriginalCvAttachment(idToken, id, selectedFile, draftWithSkills);
+        } catch {
+          // Non-fatal: candidate record was still saved
+        }
+      }
       setSavedCandidateId(id);
       onCandidateSaved(id, openResumeAfter);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save candidate.');
+      const msg = err instanceof Error ? err.message : 'Failed to save candidate.';
+      setError(msg);
     } finally {
       setIsSaving(false);
     }
@@ -232,43 +650,86 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
     parsedDraft.citizenship.trim() !== '' &&
     !parsedDraft.citizenship.toLowerCase().includes('south africa');
 
+  const bulkDoneCount = bulkQueue.filter((i) => i.status === 'done').length;
+  const bulkFailedCount = bulkQueue.filter((i) => i.status === 'failed').length;
+  const bulkQueuedCount = bulkQueue.filter((i) => i.status === 'queued').length;
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4">
       <div className="bg-white border border-slate-200 rounded-xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden">
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
           <div>
-            <h2 className="text-lg font-semibold text-slate-900">Upload & Parse Candidate CV</h2>
+            <h2 className="text-lg font-semibold text-slate-900">
+              {mode === 'batch' ? 'Bulk Upload & Parse CVs' : 'Upload & Parse Candidate CV'}
+            </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Extracts profile, SA compliance, Rand salary, candidate number, and anonymized AI marketing summaries.
             </p>
           </div>
           <button
             type="button"
+            disabled={isBulkRunning || isParsing}
             onClick={onClose}
             aria-label="Close modal"
-            className="p-2 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100 transition-colors"
+            className="p-2 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100 disabled:opacity-40 transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {(apiStatus === 'checking' || apiStatus === 'starting') && apiStatusNote && (
+            <div className="flex items-center gap-2.5 p-3 rounded-lg bg-blue-50 border border-blue-200 text-blue-900 text-xs">
+              <Loader2 className="w-4 h-4 text-blue-700 animate-spin shrink-0" />
+              <span>{apiStatusNote}</span>
+            </div>
+          )}
+
+          {apiStatus === 'error' && apiStatusNote && !error && (
+            <div className="flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs">
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <span>{apiStatusNote}</span>
+            </div>
+          )}
+
           {!parsedDraft ? (
             <>
               <div className="flex items-center justify-between gap-4 flex-wrap">
                 <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
                   <button
                     type="button"
-                    onClick={() => setMode('file')}
+                    disabled={isBulkRunning || isParsing}
+                    onClick={() => {
+                      setError(null);
+                      setMode('file');
+                    }}
                     className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                       mode === 'file' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    Upload Document
+                    Single CV
                   </button>
                   <button
                     type="button"
-                    onClick={() => setMode('paste')}
+                    disabled={isBulkRunning || isParsing}
+                    onClick={() => {
+                      setError(null);
+                      setMode('batch');
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      mode === 'batch' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Files className="w-3.5 h-3.5" />
+                    Bulk CVs (Queue)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBulkRunning || isParsing}
+                    onClick={() => {
+                      setError(null);
+                      setMode('paste');
+                    }}
                     className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                       mode === 'paste' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                     }`}
@@ -277,18 +738,20 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                   </button>
                 </div>
 
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={autoSave}
-                    onChange={(e) => setAutoSave(e.target.checked)}
-                    className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
-                  />
-                  <span>Auto-populate database immediately</span>
-                </label>
+                {mode !== 'batch' && (
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoSave}
+                      onChange={(e) => setAutoSave(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    />
+                    <span>Auto-populate database immediately</span>
+                  </label>
+                )}
               </div>
 
-              {mode === 'file' ? (
+              {mode === 'file' && (
                 <div
                   onDragOver={(e) => {
                     e.preventDefault();
@@ -336,464 +799,54 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                     </div>
                   )}
                 </div>
-              ) : (
-                <div className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Reference Filename
-                    </label>
-                    <input
-                      type="text"
-                      value={pastedFileName}
-                      onChange={(e) => setPastedFileName(e.target.value)}
-                      placeholder="Jane_Doe_CV.txt"
-                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Raw CV / Resume Text
-                    </label>
-                    <textarea
-                      rows={8}
-                      value={pastedText}
-                      onChange={(e) => setPastedText(e.target.value)}
-                      placeholder="Paste full CV or LinkedIn profile text here..."
-                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                    />
-                  </div>
-                </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Assign to Requisition (Optional)
-                  </label>
-                  <select
-                    value={assignedJobId}
-                    onChange={(e) => setAssignedJobId(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
+              {mode === 'batch' && (
+                <div className="space-y-4">
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (!isBulkRunning) setDragActive(true);
+                    }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setDragActive(false);
+                      if (!isBulkRunning) addFilesToBulkQueue(e.dataTransfer.files);
+                    }}
+                    onClick={() => {
+                      if (!isBulkRunning) batchInputRef.current?.click();
+                    }}
+                    className={`border border-dashed rounded-xl p-6 text-center cursor-pointer transition-colors ${
+                      dragActive
+                        ? 'border-blue-600 bg-blue-50/50'
+                        : 'border-slate-300 hover:border-slate-400 bg-slate-50/60'
+                    }`}
                   >
-                    <option value="">Unassigned talent pool</option>
-                    {jobs
-                      .filter((j) => j.status !== 'Archived')
-                      .map((job) => (
-                        <option key={job.id} value={job.id}>
-                          {job.title} — {job.clientName} ({job.jobType})
-                        </option>
-                      ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Initial ATS Stage
-                  </label>
-                  <select
-                    value={initialStage}
-                    onChange={(e) => setInitialStage(e.target.value as CandidateStage)}
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
-                  >
-                    {CANDIDATE_STAGES.filter((s) => s !== 'Archived').map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            </>
-          ) : (
-            <div className="space-y-5">
-              {savedCandidateId ? (
-                <div className="flex items-start gap-3 p-4 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
-                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-                  <div className="text-sm">
-                    <p className="font-semibold">
-                      Candidate extracted & saved ({parsedDraft.candidateNumber})
-                    </p>
-                    <p className="text-emerald-800 text-xs mt-0.5">
-                      {parsedDraft.fullName} and anonymized employer summaries were saved from {parsedDraft.sourceFileName}.
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-start gap-3 p-4 rounded-lg bg-blue-50 border border-blue-200 text-blue-900">
-                  <FileText className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
-                  <div className="text-sm">
-                    <p className="font-semibold">Review extracted fields before saving</p>
-                    <p className="text-blue-800 text-xs mt-0.5">
-                      Assigned Candidate Number {parsedDraft.candidateNumber}. Verify contact, compliance, and anonymized experience below.
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Candidate Number</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.candidateNumber}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, candidateNumber: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 font-mono-tabular"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.fullName}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, fullName: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Current Job Title</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.currentTitle}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, currentTitle: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">WhatsApp / Mobile</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.whatsappPhone}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, whatsappPhone: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 font-mono-tabular"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Second Contact Number</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.secondPhone}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, secondPhone: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 font-mono-tabular"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Email Address</label>
-                  <input
-                    type="email"
-                    value={parsedDraft.email}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, email: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Suburb</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.suburb}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, suburb: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">City</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.city}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, city: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">State / Province</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.state}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, state: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">LinkedIn Profile</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.linkedinUrl}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, linkedinUrl: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">GitHub Page</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.githubUrl}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, githubUrl: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Citizenship</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.citizenship}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, citizenship: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">ID Number</label>
-                  <input
-                    type="text"
-                    value={parsedDraft.idNumber}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, idNumber: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 font-mono-tabular"
-                  />
-                </div>
-                {isNonSaCitizen && (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Passport Number (Non-SA)
-                    </label>
                     <input
-                      type="text"
-                      value={parsedDraft.passportNumber}
-                      disabled={Boolean(savedCandidateId)}
-                      onChange={(e) => setParsedDraft({ ...parsedDraft, passportNumber: e.target.value })}
-                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 font-mono-tabular"
+                      ref={batchInputRef}
+                      type="file"
+                      multiple
+                      accept=".pdf,.docx,.txt,.md,.rtf,.png,.jpg,.jpeg,.webp"
+                      className="hidden"
+                      onChange={(e) => {
+                        addFilesToBulkQueue(e.target.files);
+                        e.target.value = '';
+                      }}
                     />
+                    <div className="mx-auto w-10 h-10 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-blue-700 mb-2.5">
+                      <Files className="w-5 h-5" />
+                    </div>
+                    <p className="text-sm font-medium text-slate-900">
+                      Drop multiple CVs here or click to select files
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Processes one CV at a time (PDF, DOCX, TXT, images up to 12 MB each) and saves directly to Firestore.
+                    </p>
                   </div>
-                )}
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Date of Birth</label>
-                  <input
-                    type="text"
-                    placeholder="YYYY-MM-DD"
-                    value={parsedDraft.dateOfBirth}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, dateOfBirth: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 font-mono-tabular"
-                  />
-                </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Notice Period</label>
-                  <select
-                    value={parsedDraft.noticePeriod}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) =>
-                      setParsedDraft({
-                        ...parsedDraft,
-                        noticePeriod: e.target.value as NoticePeriodOption,
-                      })
-                    }
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  >
-                    <option value="">Select notice period...</option>
-                    {NOTICE_PERIOD_OPTIONS.map((opt) => (
-                      <option key={opt} value={opt}>
-                        {opt}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Current Salary (ZAR)</label>
-                  <div className="flex gap-2">
-                    <input
-                      type="number"
-                      min={0}
-                      value={parsedDraft.currentSalary || ''}
-                      disabled={Boolean(savedCandidateId)}
-                      placeholder="R"
-                      onChange={(e) =>
-                        setParsedDraft({ ...parsedDraft, currentSalary: Number(e.target.value) || 0 })
-                      }
-                      className="flex-1 min-w-0 px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 font-mono-tabular"
-                    />
-                    <select
-                      value={parsedDraft.salaryFrequency}
-                      disabled={Boolean(savedCandidateId)}
-                      onChange={(e) =>
-                        setParsedDraft({
-                          ...parsedDraft,
-                          salaryFrequency: e.target.value as SalaryFrequencyOption,
-                        })
-                      }
-                      className="w-28 px-2 py-2 text-xs bg-white border border-slate-200 rounded-lg disabled:bg-slate-50"
-                    >
-                      <option value="">Freq...</option>
-                      <option value="Per Month">Per Month</option>
-                      <option value="Per Hour">Per Hour</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Extracted Skills (comma-separated)
-                </label>
-                <input
-                  type="text"
-                  value={skillsText}
-                  disabled={Boolean(savedCandidateId)}
-                  onChange={(e) => setSkillsText(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Executive Summary (Formatted Resume)
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={parsedDraft.summary}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, summary: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Speculative AI Sales Pitch (Anonymized)
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={parsedDraft.speculativePitch}
-                    disabled={Boolean(savedCandidateId)}
-                    onChange={(e) =>
-                      setParsedDraft({ ...parsedDraft, speculativePitch: e.target.value })
-                    }
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-2 border-t border-slate-200">
-                <p className="text-xs font-semibold text-slate-700 mb-2">
-                  Work History ({parsedDraft.workHistory.length} roles extracted with industry & anonymized summaries)
-                </p>
-                <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                  {parsedDraft.workHistory.length === 0 ? (
-                    <p className="text-xs text-slate-500">No structured work history entries found.</p>
-                  ) : (
-                    parsedDraft.workHistory.map((item, idx) => (
-                      <div key={idx} className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                        <div className="flex items-center justify-between gap-2 text-xs">
-                          <span className="font-semibold text-slate-900">
-                            {item.role} · {item.company}
-                            {item.industry ? (
-                              <span className="font-normal text-blue-700"> · {item.industry}</span>
-                            ) : null}
-                          </span>
-                          <span className="text-slate-500 font-mono-tabular shrink-0">{item.period}</span>
-                        </div>
-                        {item.anonymizedSummary && (
-                          <p className="text-xs text-slate-600 whitespace-pre-line line-clamp-2">
-                            Anonymized: {item.anonymizedSummary}
-                          </p>
-                        )}
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {error && (
-            <div className="flex items-start gap-2.5 p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs">
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-              <span>{error}</span>
-            </div>
-          )}
-        </div>
-
-        <div className="flex items-center justify-between gap-3 px-6 py-4 border-t border-slate-200 bg-slate-50">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-sm font-medium text-slate-700 hover:text-slate-900 rounded-lg hover:bg-slate-200/60 transition-colors whitespace-nowrap shrink-0"
-          >
-            {savedCandidateId ? 'Done' : 'Cancel'}
-          </button>
-
-          <div className="flex items-center gap-3">
-            {!parsedDraft && (
-              <button
-                type="button"
-                disabled={isParsing}
-                onClick={handleParseCv}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-              >
-                {isParsing ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    Parsing CV...
-                  </>
-                ) : (
-                  <>
-                    <Upload className="w-4 h-4" />
-                    Extract Candidate Details
-                  </>
-                )}
-              </button>
-            )}
-
-            {parsedDraft && !savedCandidateId && (
-              <>
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={() => handleManualSave(false)}
-                  className="px-4 py-2 text-sm font-medium text-slate-900 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                >
-                  {isSaving ? 'Saving...' : 'Save Candidate'}
-                </button>
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={() => handleManualSave(true)}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                >
-                  Save & Open Document Studio
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </>
-            )}
-
-            {savedCandidateId && (
-              <button
-                type="button"
-                onClick={() => onCandidateSaved(savedCandidateId, true)}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
-              >
-                Open in Document Studio
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
+                  {bulkQueue.length > 0 && (
+                    <div className="border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-slate-800 font-mono-tabular">
+                          Queue ({bulkQueue.length}) · {bulkDoneCount} done ·

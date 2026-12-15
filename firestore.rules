@@ -54,31 +54,54 @@ service cloud.firestore {
         docRef.uploadedAt is string && docRef.uploadedAt.size() <= 60;
     }
 
+    function isBoundedAttachmentList(listVal, maxItems) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        (
+          listVal.size() == 0 ||
+          (
+            listVal[0] is map &&
+            listVal[0].keys().hasAll(['id', 'label', 'fileName', 'url', 'mimeType', 'sizeBytes', 'uploadedAt']) &&
+            listVal[0].keys().hasOnly(['id', 'label', 'fileName', 'url', 'mimeType', 'sizeBytes', 'uploadedAt']) &&
+            listVal[0].id is string && listVal[0].id.size() >= 1 && listVal[0].id.size() <= 128 &&
+            listVal[0].label in ['Original CV', 'ID', 'Passport', 'Formatted CV', 'Candidate Summary'] &&
+            listVal[0].fileName is string && listVal[0].fileName.size() >= 1 && listVal[0].fileName.size() <= 200 &&
+            listVal[0].url is string && listVal[0].url.size() <= 400 &&
+            listVal[0].mimeType is string && listVal[0].mimeType.size() <= 120 &&
+            listVal[0].sizeBytes is number && listVal[0].sizeBytes >= 0 && listVal[0].sizeBytes <= 25000000 &&
+            listVal[0].uploadedAt is string && listVal[0].uploadedAt.size() <= 60
+          )
+        );
+    }
+
     function isValidCandidate(data) {
       return data.keys().hasAll([
-          'ownerId', 'candidateNumber', 'fullName', 'currentTitle', 'email',
+          'ownerId', 'candidateNumber', 'candidateType', 'fullName', 'currentTitle', 'email',
           'whatsappPhone', 'secondPhone', 'linkedinUrl', 'githubUrl', 'portfolioUrl',
           'suburb', 'city', 'state', 'location', 'citizenship', 'passportNumber',
           'idNumber', 'dateOfBirth', 'noticePeriod', 'currentSalary', 'salaryFrequency',
           'desiredCompensation', 'yearsExperience', 'summary', 'speculativePitch',
           'skills', 'workHistory', 'education', 'certifications', 'languages',
-          'sourceFileName', 'stage', 'assignedJobId', 'assignedClientName',
+          'sourceFileName', 'cvParsed', 'formattedResumeGenerated', 'candidateSummaryGenerated',
+          'attachments', 'stage', 'assignedJobId', 'assignedClientName',
           'recruiterNotes', 'formattedResumeDoc', 'candidateSummaryDoc',
           'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'ownerId', 'candidateNumber', 'fullName', 'currentTitle', 'email',
+          'ownerId', 'candidateNumber', 'candidateType', 'fullName', 'currentTitle', 'email',
           'whatsappPhone', 'secondPhone', 'linkedinUrl', 'githubUrl', 'portfolioUrl',
           'suburb', 'city', 'state', 'location', 'citizenship', 'passportNumber',
           'idNumber', 'dateOfBirth', 'noticePeriod', 'currentSalary', 'salaryFrequency',
           'desiredCompensation', 'yearsExperience', 'summary', 'speculativePitch',
           'skills', 'workHistory', 'education', 'certifications', 'languages',
-          'sourceFileName', 'stage', 'assignedJobId', 'assignedClientName',
+          'sourceFileName', 'cvParsed', 'formattedResumeGenerated', 'candidateSummaryGenerated',
+          'attachments', 'stage', 'assignedJobId', 'assignedClientName',
           'recruiterNotes', 'formattedResumeDoc', 'candidateSummaryDoc',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
         data.candidateNumber is string && data.candidateNumber.size() >= 1 && data.candidateNumber.size() <= 40 &&
+        data.candidateType in ['Unqualified', 'Qualified'] &&
         data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
         data.currentTitle is string && data.currentTitle.size() <= 120 &&
         data.email is string && data.email.size() <= 160 &&
@@ -108,6 +131,10 @@ service cloud.firestore {
         isBoundedStringList(data.certifications, 15) &&
         isBoundedStringList(data.languages, 10) &&
         data.sourceFileName is string && data.sourceFileName.size() <= 200 &&
+        data.cvParsed is bool &&
+        data.formattedResumeGenerated is bool &&
+        data.candidateSummaryGenerated is bool &&
+        isBoundedAttachmentList(data.attachments, 20) &&
         data.stage in ['Sourced', 'Screening', 'Submitted', 'Interviewing', 'Offer', 'Placed', 'Archived'] &&
         data.assignedJobId is string && data.assignedJobId.size() <= 128 &&
         (data.assignedJobId == '' || isValidId(data.assignedJobId)) &&
@@ -182,6 +209,41 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidContact(data) {
+      return data.keys().hasAll([
+          'ownerId', 'clientId', 'clientName', 'fullName', 'jobTitle',
+          'department', 'email', 'phone', 'mobilePhone', 'linkedinUrl',
+          'isPrimary', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'clientId', 'clientName', 'fullName', 'jobTitle',
+          'department', 'email', 'phone', 'mobilePhone', 'linkedinUrl',
+          'isPrimary', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.clientId) &&
+        data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 140 &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        data.jobTitle is string && data.jobTitle.size() <= 120 &&
+        data.department is string && data.department.size() <= 80 &&
+        data.email is string && data.email.size() <= 160 &&
+        data.phone is string && data.phone.size() <= 40 &&
+        data.mobilePhone is string && data.mobilePhone.size() <= 40 &&
+        data.linkedinUrl is string && data.linkedinUrl.size() <= 300 &&
+        data.isPrimary is bool &&
+        data.notes is string && data.notes.size() <= 2000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMeta(data) {
+      return data.keys().hasAll(['ownerId', 'cleared20261209', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'cleared20261209', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.cleared20261209 is bool &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidSubmission(data) {
       return data.keys().hasAll([
           'ownerId', 'jobId', 'jobTitle', 'jobType', 'clientId', 'clientName',
@@ -233,6 +295,80 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidSectionTitles(titles) {
+      return titles is map &&
+        titles.keys().hasAll([
+          'recruiter_notes', 'summary', 'skills', 'experience', 'education', 'certifications'
+        ]) &&
+        titles.keys().hasOnly([
+          'recruiter_notes', 'summary', 'skills', 'experience', 'education', 'certifications'
+        ]) &&
+        titles.recruiter_notes is string && titles.recruiter_notes.size() <= 80 &&
+        titles.summary is string && titles.summary.size() <= 80 &&
+        titles.skills is string && titles.skills.size() <= 80 &&
+        titles.experience is string && titles.experience.size() <= 80 &&
+        titles.education is string && titles.education.size() <= 80 &&
+        titles.certifications is string && titles.certifications.size() <= 80;
+    }
+
+    function isValidDocumentTemplate(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'description', 'documentType', 'isDefault',
+          'layoutStyle', 'accentColor', 'fontFamily', 'headerAlignment',
+          'sectionHeadingStyle', 'density', 'skillsLayout',
+          'agencyBrandName', 'agencySubtitle', 'footerText', 'confidentialityClause',
+          'includeAgencyHeader', 'includeFooter', 'includeContactDetails', 'includeLocation',
+          'includeIdAndCitizenship', 'includeSalaryAndNotice', 'useAnonymizedWorkHistory',
+          'includeSummarySection', 'includeSkillsSection', 'includeExperienceSection',
+          'includeEducation', 'includeCertificationsSection', 'includeRecruiterNotes',
+          'sectionOrder', 'sectionTitles', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'name', 'description', 'documentType', 'isDefault',
+          'layoutStyle', 'accentColor', 'fontFamily', 'headerAlignment',
+          'sectionHeadingStyle', 'density', 'skillsLayout',
+          'agencyBrandName', 'agencySubtitle', 'footerText', 'confidentialityClause',
+          'includeAgencyHeader', 'includeFooter', 'includeContactDetails', 'includeLocation',
+          'includeIdAndCitizenship', 'includeSalaryAndNotice', 'useAnonymizedWorkHistory',
+          'includeSummarySection', 'includeSkillsSection', 'includeExperienceSection',
+          'includeEducation', 'includeCertificationsSection', 'includeRecruiterNotes',
+          'sectionOrder', 'sectionTitles', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.description is string && data.description.size() <= 240 &&
+        data.documentType in ['formatted_resume', 'candidate_summary'] &&
+        data.isDefault is bool &&
+        data.layoutStyle in ['executive', 'classic', 'modern_split', 'compact_brief'] &&
+        data.accentColor is string && data.accentColor.matches('^#[0-9A-Fa-f]{6}$') &&
+        data.fontFamily in ['sans', 'serif', 'editorial'] &&
+        data.headerAlignment in ['left', 'center'] &&
+        data.sectionHeadingStyle in ['underline', 'shaded_bar', 'minimal_caps'] &&
+        data.density in ['compact', 'standard', 'spacious'] &&
+        data.skillsLayout in ['inline_dots', 'columns'] &&
+        data.agencyBrandName is string && data.agencyBrandName.size() <= 120 &&
+        data.agencySubtitle is string && data.agencySubtitle.size() <= 160 &&
+        data.footerText is string && data.footerText.size() <= 240 &&
+        data.confidentialityClause is string && data.confidentialityClause.size() <= 600 &&
+        data.includeAgencyHeader is bool &&
+        data.includeFooter is bool &&
+        data.includeContactDetails is bool &&
+        data.includeLocation is bool &&
+        data.includeIdAndCitizenship is bool &&
+        data.includeSalaryAndNotice is bool &&
+        data.useAnonymizedWorkHistory is bool &&
+        data.includeSummarySection is bool &&
+        data.includeSkillsSection is bool &&
+        data.includeExperienceSection is bool &&
+        data.includeEducation is bool &&
+        data.includeCertificationsSection is bool &&
+        data.includeRecruiterNotes is bool &&
+        isBoundedStringList(data.sectionOrder, 8) &&
+        isValidSectionTitles(data.sectionTitles) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidActivity(data) {
       return data.keys().hasAll([
           'ownerId', 'entityType', 'entityId', 'entityName', 'actionType', 'summary', 'createdAt'
@@ -241,13 +377,14 @@ service cloud.firestore {
           'ownerId', 'entityType', 'entityId', 'entityName', 'actionType', 'summary', 'createdAt'
         ]) &&
         isValidId(data.ownerId) &&
-        data.entityType in ['Candidate', 'Client', 'Job', 'Submission'] &&
+        data.entityType in ['Candidate', 'Client', 'Contact', 'Job', 'Submission'] &&
         isValidId(data.entityId) &&
         data.entityName is string && data.entityName.size() >= 1 && data.entityName.size() <= 140 &&
         data.actionType in [
           'CV Parsed', 'Stage Updated', 'Note Logged', 'Client Call',
           'Lead Converted', 'Resume Generated', 'Job Created',
-          'Document Uploaded', 'Word Doc Exported', 'Candidate Submitted'
+          'Document Uploaded', 'Word Doc Exported', 'Candidate Submitted',
+          'Document Template Saved', 'Contact Added', 'Qualification Updated'
         ] &&
         data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 500 &&
         data.createdAt is timestamp;
@@ -282,14 +419,18 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['stage', 'assignedJobId', 'assignedClientName', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['formattedResumeDoc', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['candidateSummaryDoc', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['formattedResumeDoc', 'formattedResumeGenerated', 'attachments', 'candidateType', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['candidateSummaryDoc', 'candidateSummaryGenerated', 'attachments', 'candidateType', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['attachments', 'cvParsed', 'candidateType', 'sourceFileName', 'formattedResumeDoc', 'candidateSummaryDoc', 'formattedResumeGenerated', 'candidateSummaryGenerated', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'candidateNumber', 'fullName', 'currentTitle', 'email',
+            'candidateNumber', 'candidateType', 'fullName', 'currentTitle', 'email',
             'whatsappPhone', 'secondPhone', 'linkedinUrl', 'githubUrl', 'portfolioUrl',
             'suburb', 'city', 'state', 'location', 'citizenship', 'passportNumber',
             'idNumber', 'dateOfBirth', 'noticePeriod', 'currentSalary', 'salaryFrequency',
             'desiredCompensation', 'yearsExperience', 'summary', 'speculativePitch',
             'skills', 'workHistory', 'education', 'certifications', 'languages',
-            'sourceFileName', 'stage', 'assignedJobId', 'assignedClientName',
+            'sourceFileName', 'cvParsed', 'formattedResumeGenerated', 'candidateSummaryGenerated',
+            'attachments', 'stage', 'assignedJobId', 'assignedClientName',
             'recruiterNotes', 'formattedResumeDoc', 'candidateSummaryDoc', 'updatedAt'
           ])
         );
@@ -357,6 +498,59 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(clientId) && (existing().ownerId == request.auth.uid || isAdmin());
     }
 
+    match /contacts/{contactId} {
+      allow get: if isSignedIn() && isValidId(contactId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(contactId) &&
+        isValidContact(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/clients/$(incoming().clientId)) &&
+        (get(/databases/$(database)/documents/clients/$(incoming().clientId)).data.ownerId == request.auth.uid || isAdmin());
+      allow update: if isVerifiedUser() &&
+        isValidId(contactId) &&
+        isValidContact(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().clientId == existing().clientId ||
+          (
+            exists(/databases/$(database)/documents/clients/$(incoming().clientId)) &&
+            (get(/databases/$(database)/documents/clients/$(incoming().clientId)).data.ownerId == request.auth.uid || isAdmin())
+          )
+        ) &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'clientId', 'clientName', 'fullName', 'jobTitle', 'department',
+            'email', 'phone', 'mobilePhone', 'linkedinUrl', 'isPrimary', 'notes', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(contactId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /workspaceMeta/{metaId} {
+      allow get: if isSignedIn() && isValidId(metaId) && (metaId == request.auth.uid || isAdmin());
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(metaId) &&
+        (metaId == request.auth.uid || isAdmin()) &&
+        isValidWorkspaceMeta(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(metaId) &&
+        (metaId == request.auth.uid || isAdmin()) &&
+        isValidWorkspaceMeta(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(metaId) && (metaId == request.auth.uid || isAdmin());
+    }
+
     match /submissions/{submissionId} {
       allow get: if isSignedIn() && isValidId(submissionId) && (existing().ownerId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
@@ -367,7 +561,8 @@ service cloud.firestore {
         incoming().submittedAt == request.time &&
         incoming().updatedAt == request.time &&
         exists(/databases/$(database)/documents/jobs/$(incoming().jobId)) &&
-        exists(/databases/$(database)/documents/candidates/$(incoming().candidateId));
+        exists(/databases/$(database)/documents/candidates/$(incoming().candidateId)) &&
+        get(/databases/$(database)/documents/candidates/$(incoming().candidateId)).data.candidateType == 'Qualified';
       allow update: if isVerifiedUser() &&
         isValidId(submissionId) &&
         isValidSubmission(incoming()) &&
@@ -400,6 +595,39 @@ service cloud.firestore {
         (
           isAdmin() ||
           incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetJobType', 'isDefault', 'subject', 'body', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(templateId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /documentTemplates/{templateId} {
+      allow get: if isSignedIn() && isValidId(templateId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(templateId) &&
+        isValidDocumentTemplate(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(templateId) &&
+        isValidDocumentTemplate(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'documentType', 'isDefault',
+            'layoutStyle', 'accentColor', 'fontFamily', 'headerAlignment',
+            'sectionHeadingStyle', 'density', 'skillsLayout',
+            'agencyBrandName', 'agencySubtitle', 'footerText', 'confidentialityClause',
+            'includeAgencyHeader', 'includeFooter', 'includeContactDetails', 'includeLocation',
+            'includeIdAndCitizenship', 'includeSalaryAndNotice', 'useAnonymizedWorkHistory',
+            'includeSummarySection', 'includeSkillsSection', 'includeExperienceSection',
+            'includeEducation', 'includeCertificationsSection', 'includeRecruiterNotes',
+            'sectionOrder', 'sectionTitles', 'updatedAt'
+          ])
         );
       allow delete: if isVerifiedUser() && isValidId(templateId) && (existing().ownerId == request.auth.uid || isAdmin());
     }
