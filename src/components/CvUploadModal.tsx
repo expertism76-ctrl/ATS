@@ -849,4 +849,413 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                     <div className="border border-slate-200 rounded-xl overflow-hidden">
                       <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-xs">
                         <span className="font-semibold text-slate-800 font-mono-tabular">
-                          Queue ({bulkQueue.length}) · {bulkDoneCount} done ·
+                          Queue ({bulkQueue.length}) · {bulkDoneCount} done · {bulkFailedCount} failed · {bulkQueuedCount} queued
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {bulkFailedCount > 0 && !isBulkRunning && (
+                            <button
+                              type="button"
+                              onClick={retryFailedBulkItems}
+                              className="text-blue-700 hover:text-blue-800 font-medium underline"
+                            >
+                              Retry Failed
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setBulkQueue([])}
+                            disabled={isBulkRunning}
+                            className="text-slate-500 hover:text-slate-800 disabled:opacity-40"
+                          >
+                            Clear Queue
+                          </button>
+                        </div>
+                      </div>
+                      <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
+                        {bulkQueue.map((item) => (
+                          <div key={item.id} className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <FileText className="w-4 h-4 text-slate-400 shrink-0" />
+                              <div className="min-w-0">
+                                <p className="font-medium text-slate-900 truncate">{item.file.name}</p>
+                                {item.candidateName && item.candidateName !== item.file.name && (
+                                  <p className="text-slate-500 truncate">Candidate: {item.candidateName}</p>
+                                )}
+                                {item.error && <p className="text-rose-600 truncate">{item.error}</p>}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-3 shrink-0">
+                              {item.status === 'queued' && (
+                                <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">Queued</span>
+                              )}
+                              {item.status === 'parsing' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-medium">
+                                  <Loader2 className="w-3 h-3 animate-spin" /> Parsing...
+                                </span>
+                              )}
+                              {item.status === 'saving' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">
+                                  <Loader2 className="w-3 h-3 animate-spin" /> Saving...
+                                </span>
+                              )}
+                              {item.status === 'done' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
+                                  <CheckCircle2 className="w-3 h-3" /> Done
+                                </span>
+                              )}
+                              {item.status === 'failed' && (
+                                <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-medium">Failed</span>
+                              )}
+                              {!isBulkRunning && item.status !== 'parsing' && item.status !== 'saving' && (
+                                <button
+                                  type="button"
+                                  onClick={() => removeBulkItem(item.id)}
+                                  className="text-slate-400 hover:text-slate-700 p-1"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {mode === 'paste' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Candidate Name / File Label
+                    </label>
+                    <input
+                      type="text"
+                      value={pastedFileName}
+                      onChange={(e) => setPastedFileName(e.target.value)}
+                      placeholder="e.g. John_Doe_CV.txt"
+                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Paste CV Text Content
+                    </label>
+                    <textarea
+                      rows={10}
+                      value={pastedText}
+                      onChange={(e) => setPastedText(e.target.value)}
+                      placeholder="Paste full resume text here..."
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Assign to Job (Optional)
+                  </label>
+                  <select
+                    value={assignedJobId}
+                    onChange={(e) => setAssignedJobId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  >
+                    <option value="">-- Unassigned (General Pool) --</option>
+                    {jobs.map((j) => (
+                      <option key={j.id} value={j.id}>
+                        {j.title} {j.clientName ? `(${j.clientName})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Initial Candidate Stage
+                  </label>
+                  <select
+                    value={initialStage}
+                    onChange={(e) => setInitialStage(e.target.value as CandidateStage)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  >
+                    {CANDIDATE_STAGES.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-6">
+              <div className="flex items-center justify-between p-4 rounded-xl bg-emerald-50 border border-emerald-200">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                    <CheckCircle2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold text-emerald-900">
+                      CV successfully parsed &amp; extracted!
+                    </p>
+                    <p className="text-xs text-emerald-700 mt-0.5">
+                      Review extracted candidate details below before opening the Resume Studio.
+                    </p>
+                  </div>
+                </div>
+                {savedCandidateId && (
+                  <span className="px-2.5 py-1 rounded-full bg-emerald-200/60 text-emerald-900 font-mono text-xs font-medium">
+                    Saved to DB
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    value={parsedDraft.fullName}
+                    onChange={(e) => setParsedDraft({ ...parsedDraft, fullName: e.target.value })}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Current Title / Role</label>
+                  <input
+                    type="text"
+                    value={parsedDraft.currentTitle}
+                    onChange={(e) => setParsedDraft({ ...parsedDraft, currentTitle: e.target.value })}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Email Address</label>
+                  <input
+                    type="email"
+                    value={parsedDraft.email}
+                    onChange={(e) => setParsedDraft({ ...parsedDraft, email: e.target.value })}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">WhatsApp / Phone</label>
+                  <input
+                    type="text"
+                    value={parsedDraft.whatsappPhone}
+                    onChange={(e) => setParsedDraft({ ...parsedDraft, whatsappPhone: e.target.value })}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Location (City, Suburb)</label>
+                  <input
+                    type="text"
+                    value={parsedDraft.location}
+                    onChange={(e) => setParsedDraft({ ...parsedDraft, location: e.target.value })}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Citizenship</label>
+                  <input
+                    type="text"
+                    value={parsedDraft.citizenship}
+                    onChange={(e) => setParsedDraft({ ...parsedDraft, citizenship: e.target.value })}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                  {isNonSaCitizen && (
+                    <p className="text-[11px] text-amber-600 mt-1 font-medium">
+                      Non-SA citizen: work permit or permanent residency check advised.
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">ID Number / Passport</label>
+                  <input
+                    type="text"
+                    value={parsedDraft.idNumber || parsedDraft.passportNumber}
+                    onChange={(e) => setParsedDraft({ ...parsedDraft, idNumber: e.target.value })}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Notice Period</label>
+                  <select
+                    value={parsedDraft.noticePeriod}
+                    onChange={(e) => setParsedDraft({ ...parsedDraft, noticePeriod: e.target.value as NoticePeriodOption })}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  >
+                    {NOTICE_PERIOD_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Current Monthly Salary (ZAR)</label>
+                  <input
+                    type="number"
+                    value={parsedDraft.currentSalary}
+                    onChange={(e) => setParsedDraft({ ...parsedDraft, currentSalary: Number(e.target.value) || 0 })}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Skills (comma-separated)</label>
+                <input
+                  type="text"
+                  value={skillsText}
+                  onChange={(e) => setSkillsText(e.target.value)}
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Professional Summary</label>
+                <textarea
+                  rows={3}
+                  value={parsedDraft.summary}
+                  onChange={(e) => setParsedDraft({ ...parsedDraft, summary: e.target.value })}
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 space-y-1.5">
+              <div className="flex items-center gap-2 font-semibold text-xs">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{error}</span>
+                {errorStatusCode && (
+                  <span className="ml-auto px-1.5 py-0.5 bg-rose-100 text-rose-700 rounded text-[10px] font-mono">
+                    HTTP {errorStatusCode}
+                  </span>
+                )}
+              </div>
+              {errorDetails && (
+                <p className="text-xs text-rose-700 font-mono bg-rose-100/60 p-2 rounded whitespace-pre-wrap">
+                  {errorDetails}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between px-6 py-4 border-t border-slate-200 bg-slate-50">
+          {parsedDraft ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setParsedDraft(null);
+                  setSavedCandidateId(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Upload Another CV
+              </button>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => handleManualSave(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-50 transition-colors"
+                >
+                  {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin mx-auto" /> : 'Save & Close'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => handleManualSave(true)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm disabled:opacity-50 transition-colors"
+                >
+                  {isSaving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin mx-auto" />
+                  ) : (
+                    <>
+                      <span>Save &amp; Open Resume Studio</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="text-xs text-slate-500">
+                {mode === 'batch'
+                  ? `${bulkQueue.length} file(s) in queue (${bulkDoneCount} completed)`
+                  : selectedFile
+                  ? `Selected: ${selectedFile.name}`
+                  : mode === 'paste'
+                  ? 'Pasted text mode active'
+                  : 'No file selected'}
+              </div>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={isParsing || isBulkRunning}
+                  onClick={onClose}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors"
+                >
+                  Cancel
+                </button>
+                {mode === 'batch' ? (
+                  <button
+                    type="button"
+                    disabled={isBulkRunning || bulkQueue.filter((i) => i.status === 'queued').length === 0}
+                    onClick={handleStartBulkUpload}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm disabled:opacity-50 transition-colors"
+                  >
+                    {isBulkRunning ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Processing Bulk Queue...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5" />
+                        <span>Run Bulk Parse ({bulkQueue.filter((i) => i.status === 'queued').length})</span>
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isParsing || (mode === 'file' && !selectedFile) || (mode === 'paste' && !pastedText.trim())}
+                    onClick={handleParseCv}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm disabled:opacity-50 transition-colors"
+                  >
+                    {isParsing ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>
+                          {parsePhase === 'waiting-server'
+                            ? 'Warming Backend...'
+                            : parsePhase === 'saving'
+                            ? 'Saving Candidate...'
+                            : 'Extracting CV...'}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>Parse &amp; Extract CV</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
