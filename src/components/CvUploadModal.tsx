@@ -856,8 +856,9 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                             <button
                               type="button"
                               onClick={retryFailedBulkItems}
-                              className="text-blue-700 hover:text-blue-800 font-medium underline"
+                              className="inline-flex items-center gap-1 text-blue-700 hover:text-blue-800 font-medium underline"
                             >
+                              <RotateCcw className="w-3 h-3" />
                               Retry Failed
                             </button>
                           )}
@@ -910,6 +911,7 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => removeBulkItem(item.id)}
+                                  aria-label={`Remove ${item.file.name}`}
                                   className="text-slate-400 hover:text-slate-700 p-1"
                                 >
                                   <X className="w-3.5 h-3.5" />
@@ -1245,6 +1247,7 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                       </>
                     ) : (
                       <>
+                        <Upload className="w-3.5 h-3.5" />
                         <span>Parse &amp; Extract CV</span>
                         <ArrowRight className="w-3.5 h-3.5" />
                       </>
