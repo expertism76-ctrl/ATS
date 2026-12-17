@@ -1,13 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Briefcase,
+  Calendar,
   Download,
   ExternalLink,
   FileText,
+  GraduationCap,
   Loader2,
   Paperclip,
   Plus,
   Send,
   Sparkles,
+  StickyNote,
   Trash2,
   Upload,
   X,
@@ -20,34 +24,55 @@ import {
   type QualificationStepKey,
 } from '../utils/candidateQualification';
 import {
+  createApplicationRecord,
+  createCandidateEducationRecord,
+  createCandidateExperienceRecord,
   createCandidateRecord,
+  createInterviewRecord,
+  createNoteRecord,
+  deleteApplicationRecord,
+  deleteCandidateEducationRecord,
+  deleteCandidateExperienceRecord,
   deleteCandidateRecord,
+  deleteInterviewRecord,
+  deleteNoteRecord,
+  fetchApplicationsByCandidate,
+  fetchCandidateEducation,
+  fetchCandidateExperience,
+  fetchInterviewsByApplication,
+  fetchNotesByEntity,
   generateCandidateNumber,
+  updateApplicationStage,
   updateCandidateAttachmentsAndFlags,
   updateCandidateDocumentSlot,
+  updateCandidateEducationRecord,
+  updateCandidateExperienceRecord,
   updateCandidateRecord,
-  updateSubmissionStatus,
   type CandidateInput,
 } from '../services/firestoreService';
 import {
+  APPLICATION_STAGES,
   CANDIDATE_ATTACHMENT_LABELS,
   CANDIDATE_STAGES,
   EMPTY_DOC_REF,
+  INTERVIEW_FORMATS,
   NOTICE_PERIOD_OPTIONS,
-  SUBMISSION_STATUSES,
+  type Application,
+  type ApplicationStage,
   type Candidate,
   type CandidateAttachment,
   type CandidateAttachmentLabel,
   type CandidateDocRef,
   type CandidateDocumentSlot,
+  type CandidateEducation,
+  type CandidateExperience,
   type CandidateStage,
-  type EducationEntry,
+  type Client,
+  type Interview,
+  type InterviewFormat,
   type Job,
-  type NoticePeriodOption,
+  type Note,
   type SalaryFrequencyOption,
-  type Submission,
-  type SubmissionStatus,
-  type WorkHistoryEntry,
 } from '../types';
 import { QualificationChecklistBanner } from './QualificationChecklistBanner';
 
@@ -55,15 +80,22 @@ interface CandidateDrawerProps {
   ownerId: string;
   candidate: Candidate | null;
   jobs: Job[];
-  submissions: Submission[];
+  clients?: Client[];
+  applications: Application[];
   onClose: () => void;
   onOpenResumeStudio?: (candidateId: string, docType?: CandidateDocumentSlot) => void;
   onSubmitToClient?: (candidate: Candidate) => void;
 }
 
-type DrawerTab = 'profile' | 'experience' | 'documents' | 'submissions';
+type DrawerTab =
+  | 'profile'
+  | 'experience'
+  | 'education'
+  | 'applications'
+  | 'documents'
+  | 'notes';
 
-function formatRand(amount: number, freq: SalaryFrequencyOption): string {
+function formatRand(amount: number, freq: SalaryFrequencyOption | string): string {
   if (!amount || amount <= 0) return '—';
   const r = `R ${new Intl.NumberFormat('en-ZA').format(Math.round(amount))}`;
   return freq ? `${r} ${freq}` : r;
@@ -72,119 +104,277 @@ function formatRand(amount: number, freq: SalaryFrequencyOption): string {
 function formatDate(ts: unknown): string {
   if (!ts) return 'Just now';
   let ms = 0;
-  if (typeof ts === 'object' && ts !== null && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
+  if (
+    typeof ts === 'object' &&
+    ts !== null &&
+    'toMillis' in ts &&
+    typeof (ts as { toMillis: () => number }).toMillis === 'function'
+  ) {
     ms = (ts as { toMillis: () => number }).toMillis();
-  } else if (typeof ts === 'object' && ts !== null && 'seconds' in ts && typeof (ts as { seconds: number }).seconds === 'number') {
+  } else if (
+    typeof ts === 'object' &&
+    ts !== null &&
+    'seconds' in ts &&
+    typeof (ts as { seconds: number }).seconds === 'number'
+  ) {
     ms = (ts as { seconds: number }).seconds * 1000;
+  } else if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    if (!Number.isNaN(parsed)) ms = parsed;
   }
   if (!ms) return 'Just now';
-  return new Date(ms).toLocaleDateString('en-ZA', { year: 'numeric', month: 'short', day: 'numeric' });
+  return new Date(ms).toLocaleDateString('en-ZA', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+function buildInitialForm(candidate: Candidate | null): CandidateInput {
+  if (candidate) {
+    return {
+      legacy_code: candidate.legacy_code || generateCandidateNumber(),
+      first_name: candidate.first_name || '',
+      last_name: candidate.last_name || '',
+      full_name: candidate.full_name || '',
+      email: candidate.email || '',
+      secondary_email: candidate.secondary_email || '',
+      phone: candidate.phone || '',
+      mobile: candidate.mobile || '',
+      id_number: candidate.id_number || '',
+      passport_number: candidate.passport_number || '',
+      date_of_birth: candidate.date_of_birth || '',
+      citizenship: candidate.citizenship || 'South African',
+      street: candidate.street || '',
+      city: candidate.city || '',
+      state_province: candidate.state_province || '',
+      zip_code: candidate.zip_code || '',
+      country: candidate.country || 'South Africa',
+      region: candidate.region || '',
+      municipality: candidate.municipality || '',
+      current_location: candidate.current_location || '',
+      open_to_relocation: Boolean(candidate.open_to_relocation),
+      current_employer: candidate.current_employer || '',
+      current_job_title: candidate.current_job_title || '',
+      experience_years: candidate.experience_years || 0,
+      highest_qualification: candidate.highest_qualification || '',
+      notice_period: candidate.notice_period || '',
+      skill_set: candidate.skill_set || [],
+      top_technical_skills: candidate.top_technical_skills || '',
+      technologies_tools: candidate.technologies_tools || '',
+      certifications: candidate.certifications || [],
+      candidate_summary: candidate.candidate_summary || '',
+      linkedin_url: candidate.linkedin_url || '',
+      sharepoint_url: candidate.sharepoint_url || '',
+      currency: candidate.currency || 'ZAR',
+      current_salary: candidate.current_salary || 0,
+      expected_salary: candidate.expected_salary || 0,
+      current_rate: candidate.current_rate || 0,
+      expected_rate: candidate.expected_rate || 0,
+      rate_to_client: candidate.rate_to_client || 0,
+      current_annual_package: candidate.current_annual_package || 0,
+      current_benefits: candidate.current_benefits || '',
+      annual_leave_days: candidate.annual_leave_days || 0,
+      open_to_contract: Boolean(candidate.open_to_contract),
+      open_to_permanent: candidate.open_to_permanent ?? true,
+      candidate_status: candidate.candidate_status || 'New',
+      candidate_stage: candidate.candidate_stage || 'Sourced',
+      source: candidate.source || '',
+      origin: candidate.origin || '',
+      is_active: candidate.is_active ?? true,
+      is_hot: Boolean(candidate.is_hot),
+      is_fresh: Boolean(candidate.is_fresh),
+      is_unqualified: Boolean(candidate.is_unqualified),
+      reason_for_rejection: candidate.reason_for_rejection || '',
+      rating: candidate.rating || 0,
+      qualified: Boolean(candidate.qualified),
+      technical_recruiter: candidate.technical_recruiter || '',
+      sent_to_recruitment_lead: Boolean(candidate.sent_to_recruitment_lead),
+      sent_to_technical_lead: Boolean(candidate.sent_to_technical_lead),
+      tl_approved: Boolean(candidate.tl_approved),
+      rl_approved: Boolean(candidate.rl_approved),
+      assignment_completed: Boolean(candidate.assignment_completed),
+      assignment_location: candidate.assignment_location || '',
+      tech_assignment: candidate.tech_assignment || '',
+      ikm_tested: Boolean(candidate.ikm_tested),
+      ikm_1_subject: candidate.ikm_1_subject || '',
+      ikm_1_score: candidate.ikm_1_score || '',
+      ikm_1_percentile: candidate.ikm_1_percentile || '',
+      ikm_2_subject: candidate.ikm_2_subject || '',
+      ikm_2_score: candidate.ikm_2_score || '',
+      ikm_2_percentile: candidate.ikm_2_percentile || '',
+      speculative_pitch: candidate.speculative_pitch || '',
+      salary_frequency: candidate.salary_frequency || 'Per Month',
+      languages: candidate.languages || [],
+      source_file_name: candidate.source_file_name || '',
+      cv_parsed: Boolean(candidate.cv_parsed || candidate.source_file_name),
+      formatted_resume_generated: Boolean(candidate.formatted_resume_generated),
+      candidate_summary_generated: Boolean(candidate.candidate_summary_generated),
+      formatted_resume_doc: candidate.formatted_resume_doc || { ...EMPTY_DOC_REF },
+      candidate_summary_doc: candidate.candidate_summary_doc || { ...EMPTY_DOC_REF },
+      attachments: Array.isArray(candidate.attachments) ? candidate.attachments : [],
+      candidate_type: candidate.candidate_type || 'Unqualified',
+    };
+  }
+
+  return {
+    legacy_code: generateCandidateNumber(),
+    first_name: '',
+    last_name: '',
+    full_name: '',
+    email: '',
+    secondary_email: '',
+    phone: '',
+    mobile: '',
+    id_number: '',
+    passport_number: '',
+    date_of_birth: '',
+    citizenship: 'South African',
+    street: '',
+    city: '',
+    state_province: '',
+    zip_code: '',
+    country: 'South Africa',
+    region: '',
+    municipality: '',
+    current_location: '',
+    open_to_relocation: false,
+    current_employer: '',
+    current_job_title: '',
+    experience_years: 0,
+    highest_qualification: '',
+    notice_period: '',
+    skill_set: [],
+    top_technical_skills: '',
+    technologies_tools: '',
+    certifications: [],
+    candidate_summary: '',
+    linkedin_url: '',
+    sharepoint_url: '',
+    currency: 'ZAR',
+    current_salary: 0,
+    expected_salary: 0,
+    current_rate: 0,
+    expected_rate: 0,
+    rate_to_client: 0,
+    current_annual_package: 0,
+    current_benefits: '',
+    annual_leave_days: 0,
+    open_to_contract: false,
+    open_to_permanent: true,
+    candidate_status: 'New',
+    candidate_stage: 'Sourced',
+    source: 'Manual',
+    origin: '',
+    is_active: true,
+    is_hot: false,
+    is_fresh: false,
+    is_unqualified: false,
+    reason_for_rejection: '',
+    rating: 0,
+    qualified: false,
+    technical_recruiter: '',
+    sent_to_recruitment_lead: false,
+    sent_to_technical_lead: false,
+    tl_approved: false,
+    rl_approved: false,
+    assignment_completed: false,
+    assignment_location: '',
+    tech_assignment: '',
+    ikm_tested: false,
+    ikm_1_subject: '',
+    ikm_1_score: '',
+    ikm_1_percentile: '',
+    ikm_2_subject: '',
+    ikm_2_score: '',
+    ikm_2_percentile: '',
+    speculative_pitch: '',
+    salary_frequency: 'Per Month',
+    languages: [],
+    source_file_name: '',
+    cv_parsed: false,
+    formatted_resume_generated: false,
+    candidate_summary_generated: false,
+    formatted_resume_doc: { ...EMPTY_DOC_REF },
+    candidate_summary_doc: { ...EMPTY_DOC_REF },
+    attachments: [],
+    candidate_type: 'Unqualified',
+  };
 }
 
 export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   ownerId,
   candidate,
   jobs,
-  submissions,
+  clients = [],
+  applications,
   onClose,
   onOpenResumeStudio,
   onSubmitToClient,
 }) => {
   const [activeTab, setActiveTab] = useState<DrawerTab>('profile');
+  const [form, setForm] = useState<CandidateInput>(() => buildInitialForm(candidate));
 
-  const [form, setForm] = useState<CandidateInput>(() =>
-    candidate
-      ? {
-          candidateNumber: candidate.candidateNumber || generateCandidateNumber(),
-          fullName: candidate.fullName,
-          currentTitle: candidate.currentTitle,
-          email: candidate.email,
-          whatsappPhone: candidate.whatsappPhone,
-          secondPhone: candidate.secondPhone,
-          linkedinUrl: candidate.linkedinUrl,
-          githubUrl: candidate.githubUrl,
-          portfolioUrl: candidate.portfolioUrl,
-          suburb: candidate.suburb,
-          city: candidate.city,
-          state: candidate.state,
-          location: candidate.location,
-          citizenship: candidate.citizenship,
-          passportNumber: candidate.passportNumber,
-          idNumber: candidate.idNumber,
-          dateOfBirth: candidate.dateOfBirth,
-          noticePeriod: candidate.noticePeriod,
-          currentSalary: candidate.currentSalary,
-          salaryFrequency: candidate.salaryFrequency,
-          desiredCompensation: candidate.desiredCompensation,
-          yearsExperience: candidate.yearsExperience,
-          summary: candidate.summary,
-          speculativePitch: candidate.speculativePitch,
-          skills: candidate.skills,
-          workHistory: candidate.workHistory,
-          education: candidate.education,
-          certifications: candidate.certifications,
-          languages: candidate.languages,
-          sourceFileName: candidate.sourceFileName,
-          stage: candidate.stage,
-          assignedJobId: candidate.assignedJobId,
-          assignedClientName: candidate.assignedClientName,
-          recruiterNotes: candidate.recruiterNotes,
-          formattedResumeDoc: candidate.formattedResumeDoc || { ...EMPTY_DOC_REF },
-          candidateSummaryDoc: candidate.candidateSummaryDoc || { ...EMPTY_DOC_REF },
-          candidateType: candidate.candidateType || 'Unqualified',
-          cvParsed: Boolean(candidate.cvParsed || candidate.sourceFileName),
-          formattedResumeGenerated: Boolean(candidate.formattedResumeGenerated),
-          candidateSummaryGenerated: Boolean(candidate.candidateSummaryGenerated),
-          attachments: Array.isArray(candidate.attachments) ? candidate.attachments : [],
-        }
-      : {
-          candidateNumber: generateCandidateNumber(),
-          fullName: '',
-          currentTitle: '',
-          email: '',
-          whatsappPhone: '',
-          secondPhone: '',
-          linkedinUrl: '',
-          githubUrl: '',
-          portfolioUrl: '',
-          suburb: '',
-          city: '',
-          state: '',
-          location: '',
-          citizenship: 'South African',
-          passportNumber: '',
-          idNumber: '',
-          dateOfBirth: '',
-          noticePeriod: '',
-          currentSalary: 0,
-          salaryFrequency: 'Per Month',
-          desiredCompensation: '',
-          yearsExperience: 0,
-          summary: '',
-          speculativePitch: '',
-          skills: [],
-          workHistory: [],
-          education: [],
-          certifications: [],
-          languages: [],
-          sourceFileName: '',
-          stage: 'Sourced',
-          assignedJobId: '',
-          assignedClientName: '',
-          recruiterNotes: '',
-          formattedResumeDoc: { ...EMPTY_DOC_REF },
-          candidateSummaryDoc: { ...EMPTY_DOC_REF },
-          candidateType: 'Unqualified',
-          cvParsed: false,
-          formattedResumeGenerated: false,
-          candidateSummaryGenerated: false,
-          attachments: [],
-        }
-  );
-
-  const [skillsInput, setSkillsInput] = useState((candidate?.skills || []).join(', '));
+  const [skillsInput, setSkillsInput] = useState((candidate?.skill_set || []).join(', '));
   const [certsInput, setCertsInput] = useState((candidate?.certifications || []).join(', '));
   const [langsInput, setLangsInput] = useState((candidate?.languages || []).join(', '));
+
+  // Relational child states
+  const [expRows, setExpRows] = useState<CandidateExperience[]>([]);
+  const [eduRows, setEduRows] = useState<CandidateEducation[]>([]);
+  const [localApps, setLocalApps] = useState<Application[]>([]);
+  const [noteRows, setNoteRows] = useState<Note[]>([]);
+  const [loadingChildren, setLoadingChildren] = useState(false);
+
+  // Draft rows when creating a brand-new candidate (!candidate)
+  const [draftExpRows, setDraftExpRows] = useState<
+    Array<{
+      id: string;
+      job_title: string;
+      company: string;
+      start_date: string;
+      end_date: string;
+      is_current: boolean;
+      summary: string;
+      industry: string;
+      anonymized_summary: string;
+    }>
+  >([]);
+  const [draftEduRows, setDraftEduRows] = useState<
+    Array<{
+      id: string;
+      degree: string;
+      major: string;
+      start_date: string;
+      end_date: string;
+      institution: string;
+      currently_pursuing: boolean;
+    }>
+  >([]);
+
+  // Interviews per application
+  const [expandedAppId, setExpandedAppId] = useState<string | null>(null);
+  const [interviewsByAppId, setInterviewsByAppId] = useState<Record<string, Interview[]>>({});
+  const [loadingInterviewsId, setLoadingInterviewsId] = useState<string | null>(null);
+  const [newIntScheduledAt, setNewIntScheduledAt] = useState(() =>
+    new Date().toISOString().slice(0, 16)
+  );
+  const [newIntFormat, setNewIntFormat] = useState<InterviewFormat>('Video');
+  const [newIntInterviewers, setNewIntInterviewers] = useState('');
+  const [savingInterview, setSavingInterview] = useState(false);
+
+  // Quick apply to job
+  const [applyJobId, setApplyJobId] = useState('');
+  const [applyStage, setApplyStage] = useState<ApplicationStage>('Sourced');
+  const [applyNotes, setApplyNotes] = useState('');
+  const [creatingApp, setCreatingApp] = useState(false);
+
+  // Quick note
+  const [noteType, setNoteType] = useState('Screening Call');
+  const [noteContent, setNoteContent] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
+
+  // Document & attachment actions
   const [saving, setSaving] = useState(false);
   const [uploadingSlot, setUploadingSlot] = useState<CandidateDocumentSlot | null>(null);
   const [viewingSlot, setViewingSlot] = useState<CandidateDocumentSlot | null>(null);
@@ -203,96 +393,261 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     setForm((prev) => ({
       ...prev,
       attachments: Array.isArray(candidate.attachments) ? candidate.attachments : [],
-      formattedResumeDoc: candidate.formattedResumeDoc || { ...EMPTY_DOC_REF },
-      candidateSummaryDoc: candidate.candidateSummaryDoc || { ...EMPTY_DOC_REF },
-      cvParsed: Boolean(candidate.cvParsed || candidate.sourceFileName),
-      formattedResumeGenerated: Boolean(candidate.formattedResumeGenerated),
-      candidateSummaryGenerated: Boolean(candidate.candidateSummaryGenerated),
-      candidateType: candidate.candidateType,
+      formatted_resume_doc: candidate.formatted_resume_doc || { ...EMPTY_DOC_REF },
+      candidate_summary_doc: candidate.candidate_summary_doc || { ...EMPTY_DOC_REF },
+      cv_parsed: Boolean(candidate.cv_parsed || candidate.source_file_name),
+      formatted_resume_generated: Boolean(candidate.formatted_resume_generated),
+      candidate_summary_generated: Boolean(candidate.candidate_summary_generated),
+      candidate_type: candidate.candidate_type || 'Unqualified',
+      qualified: Boolean(candidate.qualified),
     }));
   }, [
+    candidate,
     candidate?.id,
     candidate?.attachments,
-    candidate?.formattedResumeDoc,
-    candidate?.candidateSummaryDoc,
-    candidate?.cvParsed,
-    candidate?.formattedResumeGenerated,
-    candidate?.candidateSummaryGenerated,
-    candidate?.candidateType,
+    candidate?.formatted_resume_doc,
+    candidate?.candidate_summary_doc,
+    candidate?.cv_parsed,
+    candidate?.formatted_resume_generated,
+    candidate?.candidate_summary_generated,
+    candidate?.candidate_type,
+    candidate?.qualified,
   ]);
 
-  const liveSkills = skillsInput.split(',').map((s) => s.trim()).filter(Boolean);
-  const liveCerts = certsInput.split(',').map((s) => s.trim()).filter(Boolean);
-  const liveLangs = langsInput.split(',').map((s) => s.trim()).filter(Boolean);
+  useEffect(() => {
+    if (!candidate?.id) {
+      setExpRows([]);
+      setEduRows([]);
+      setLocalApps([]);
+      setNoteRows([]);
+      return;
+    }
+    let active = true;
+    setLoadingChildren(true);
+    Promise.all([
+      fetchCandidateExperience(ownerId, candidate.id),
+      fetchCandidateEducation(ownerId, candidate.id),
+      fetchApplicationsByCandidate(ownerId, candidate.id),
+      fetchNotesByEntity(ownerId, 'candidate_id', candidate.id),
+    ])
+      .then(([exps, edus, apps, notes]) => {
+        if (!active) return;
+        setExpRows(exps);
+        setEduRows(edus);
+        setLocalApps(apps);
+        setNoteRows(notes);
+      })
+      .catch(() => {
+        // Non-fatal
+      })
+      .finally(() => {
+        if (active) setLoadingChildren(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [ownerId, candidate?.id]);
+
+  const activeExpCount = candidate ? expRows.length : draftExpRows.length;
+
+  const liveSkills = skillsInput
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const liveCerts = certsInput
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const liveLangs = langsInput
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const computedFullName =
+    form.full_name.trim() ||
+    [form.first_name, form.last_name].filter(Boolean).join(' ').trim();
+
   const liveCandidateInput: CandidateInput = {
     ...form,
-    skills: liveSkills,
+    full_name: computedFullName,
+    skill_set: liveSkills,
     certifications: liveCerts,
     languages: liveLangs,
   };
-  const liveQualification = evaluateCandidateQualification(liveCandidateInput);
 
-  const candidateSubmissions = candidate
-    ? submissions.filter((s) => s.candidateId === candidate.id)
-    : [];
+  const liveQualification = evaluateCandidateQualification(liveCandidateInput, activeExpCount);
+
+  const mergedApps = useMemo(() => {
+    if (!candidate) return [];
+    const byId = new Map<string, Application>();
+    for (const a of applications) {
+      if (a.candidate_id === candidate.id) byId.set(a.id, a);
+    }
+    for (const a of localApps) {
+      byId.set(a.id, a);
+    }
+    return Array.from(byId.values());
+  }, [applications, localApps, candidate]);
 
   const isNonSaCitizen =
     form.citizenship.trim() !== '' &&
     !form.citizenship.toLowerCase().includes('south africa');
 
-  const handleJobChange = (jobId: string) => {
-    const matchedJob = jobs.find((j) => j.id === jobId);
-    setForm({
-      ...form,
-      assignedJobId: jobId,
-      assignedClientName: matchedJob?.clientName || '',
-    });
-  };
+  const clientNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of clients) map.set(c.id, c.company_name);
+    return map;
+  }, [clients]);
 
-  const addWorkEntry = () => {
-    setForm({
-      ...form,
-      workHistory: [
-        ...form.workHistory,
-        { company: '', role: '', period: '', industry: '', highlights: '', anonymizedSummary: '' },
-      ],
-    });
-  };
-
-  const updateWorkEntry = (index: number, patch: Partial<WorkHistoryEntry>) => {
-    const next = form.workHistory.map((item, idx) => (idx === index ? { ...item, ...patch } : item));
-    setForm({ ...form, workHistory: next });
-  };
-
-  const removeWorkEntry = (index: number) => {
-    setForm({ ...form, workHistory: form.workHistory.filter((_, idx) => idx !== index) });
-  };
-
-  const addEducationEntry = () => {
-    setForm({
-      ...form,
-      education: [...form.education, { institution: '', degree: '', year: '' }],
-    });
-  };
-
-  const updateEducationEntry = (index: number, patch: Partial<EducationEntry>) => {
-    const next = form.education.map((item, idx) => (idx === index ? { ...item, ...patch } : item));
-    setForm({ ...form, education: next });
-  };
-
-  const removeEducationEntry = (index: number) => {
-    setForm({ ...form, education: form.education.filter((_, idx) => idx !== index) });
-  };
+  const buildBackendCandidatePayload = () => ({
+    ...liveCandidateInput,
+    candidateNumber: liveCandidateInput.legacy_code,
+    fullName: liveCandidateInput.full_name,
+    currentTitle: liveCandidateInput.current_job_title,
+    location: liveCandidateInput.current_location || liveCandidateInput.city,
+    skills: liveSkills,
+    summary: liveCandidateInput.candidate_summary,
+    noticePeriod: liveCandidateInput.notice_period,
+    currentSalary: liveCandidateInput.current_salary,
+    expectedSalary: liveCandidateInput.expected_salary,
+    salaryFrequency: liveCandidateInput.salary_frequency || '',
+    workHistory: expRows.map((e) => ({
+      company: e.company,
+      role: e.job_title,
+      period: `${e.start_date}${e.is_current ? ' – Present' : e.end_date ? ` – ${e.end_date}` : ''}`,
+      industry: e.industry || '',
+      highlights: e.summary,
+      anonymizedSummary: e.anonymized_summary || e.summary,
+    })),
+    education: eduRows.map((e) => ({
+      institution: e.institution,
+      degree: [e.degree, e.major].filter(Boolean).join(' · '),
+      year: e.currently_pursuing ? 'In Progress' : e.end_date || e.start_date,
+    })),
+  });
 
   const buildMergedCandidate = (): Candidate | null => {
     if (!candidate) return null;
     return {
       ...candidate,
       ...liveCandidateInput,
-      candidateType: liveQualification.candidateType,
+      qualified: liveQualification.allQualified,
+      candidate_type: liveQualification.candidateType,
     };
   };
 
+  // Experience CRUD handlers
+  const handleAddExpRow = async () => {
+    if (!candidate) {
+      setDraftExpRows((prev) => [
+        ...prev,
+        {
+          id: `draft_exp_${Date.now()}`,
+          job_title: '',
+          company: '',
+          start_date: '',
+          end_date: '',
+          is_current: false,
+          summary: '',
+          industry: '',
+          anonymized_summary: '',
+        },
+      ]);
+      return;
+    }
+    const newId = await createCandidateExperienceRecord(ownerId, {
+      candidate_id: candidate.id,
+      job_title: 'New Role',
+      company: '',
+      start_date: '',
+      end_date: '',
+      is_current: false,
+      summary: '',
+      industry: '',
+      anonymized_summary: '',
+    });
+    const refreshed = await fetchCandidateExperience(ownerId, candidate.id);
+    setExpRows(refreshed);
+    void newId;
+  };
+
+  const handleSaveExpRow = async (row: CandidateExperience) => {
+    if (!candidate) return;
+    await updateCandidateExperienceRecord(ownerId, row.id, {
+      candidate_id: candidate.id,
+      job_title: row.job_title,
+      company: row.company,
+      start_date: row.start_date,
+      end_date: row.end_date,
+      is_current: row.is_current,
+      summary: row.summary,
+      industry: row.industry,
+      anonymized_summary: row.anonymized_summary,
+    });
+  };
+
+  const handleRemoveExpRow = async (expId: string) => {
+    if (!candidate) {
+      setDraftExpRows((prev) => prev.filter((r) => r.id !== expId));
+      return;
+    }
+    await deleteCandidateExperienceRecord(expId);
+    setExpRows((prev) => prev.filter((r) => r.id !== expId));
+  };
+
+  // Education CRUD handlers
+  const handleAddEduRow = async () => {
+    if (!candidate) {
+      setDraftEduRows((prev) => [
+        ...prev,
+        {
+          id: `draft_edu_${Date.now()}`,
+          degree: '',
+          major: '',
+          start_date: '',
+          end_date: '',
+          institution: '',
+          currently_pursuing: false,
+        },
+      ]);
+      return;
+    }
+    await createCandidateEducationRecord(ownerId, {
+      candidate_id: candidate.id,
+      degree: '',
+      major: '',
+      start_date: '',
+      end_date: '',
+      institution: 'Institution',
+      currently_pursuing: false,
+    });
+    const refreshed = await fetchCandidateEducation(ownerId, candidate.id);
+    setEduRows(refreshed);
+  };
+
+  const handleSaveEduRow = async (row: CandidateEducation) => {
+    if (!candidate) return;
+    await updateCandidateEducationRecord(ownerId, row.id, {
+      candidate_id: candidate.id,
+      degree: row.degree,
+      major: row.major,
+      start_date: row.start_date,
+      end_date: row.end_date,
+      institution: row.institution,
+      currently_pursuing: row.currently_pursuing,
+    });
+  };
+
+  const handleRemoveEduRow = async (eduId: string) => {
+    if (!candidate) {
+      setDraftEduRows((prev) => prev.filter((r) => r.id !== eduId));
+      return;
+    }
+    await deleteCandidateEducationRecord(eduId);
+    setEduRows((prev) => prev.filter((r) => r.id !== eduId));
+  };
+
+  // Document PDF slots & Attachments
   const handleUploadPdfSlot = async (
     slot: CandidateDocumentSlot,
     file?: File | null,
@@ -315,7 +670,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           },
           body: JSON.stringify({
             autoGenerate: true,
-            candidate: liveCandidateInput,
+            candidate: buildBackendCandidatePayload(),
           }),
         });
       } else if (file) {
@@ -334,9 +689,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         res,
         'Failed to upload PDF document'
       );
-      if (data.error) {
-        throw new Error(data.error);
-      }
+      if (data.error) throw new Error(data.error);
 
       const docRef: CandidateDocRef = {
         fileName: data.fileName,
@@ -352,22 +705,25 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           slot,
           docRef,
           systemGenerated: autoGenerate,
+          experienceCount: expRows.length,
         });
 
       setForm((prev) => ({
         ...prev,
-        [slot === 'formatted_resume' ? 'formattedResumeDoc' : 'candidateSummaryDoc']: docRef,
+        [slot === 'formatted_resume' ? 'formatted_resume_doc' : 'candidate_summary_doc']:
+          docRef,
         [slot === 'formatted_resume'
-          ? 'formattedResumeGenerated'
-          : 'candidateSummaryGenerated']: autoGenerate
+          ? 'formatted_resume_generated'
+          : 'candidate_summary_generated']: autoGenerate
           ? true
           : prev[
               slot === 'formatted_resume'
-                ? 'formattedResumeGenerated'
-                : 'candidateSummaryGenerated'
+                ? 'formatted_resume_generated'
+                : 'candidate_summary_generated'
             ],
         attachments: nextAtts,
-        candidateType: nextType,
+        candidate_type: nextType,
+        qualified: nextType === 'Qualified',
       }));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to upload PDF.');
@@ -376,7 +732,10 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     }
   };
 
-  const handleViewOrDownloadPdf = async (slot: CandidateDocumentSlot, docRef: CandidateDocRef) => {
+  const handleViewOrDownloadPdf = async (
+    slot: CandidateDocumentSlot,
+    docRef: CandidateDocRef
+  ) => {
     if (!candidate || !docRef.url) return;
     setViewingSlot(slot);
     setError(null);
@@ -419,17 +778,19 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           candidate: mergedCand,
           slot,
           docRef: { ...EMPTY_DOC_REF },
+          experienceCount: expRows.length,
         });
       setForm((prev) => ({
         ...prev,
-        [slot === 'formatted_resume' ? 'formattedResumeDoc' : 'candidateSummaryDoc']: {
+        [slot === 'formatted_resume' ? 'formatted_resume_doc' : 'candidate_summary_doc']: {
           ...EMPTY_DOC_REF,
         },
         [slot === 'formatted_resume'
-          ? 'formattedResumeGenerated'
-          : 'candidateSummaryGenerated']: false,
+          ? 'formatted_resume_generated'
+          : 'candidate_summary_generated']: false,
         attachments: nextAtts,
-        candidateType: nextType,
+        candidate_type: nextType,
+        qualified: nextType === 'Qualified',
       }));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to clear PDF.');
@@ -464,9 +825,11 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       if (uploaded.error) throw new Error(uploaded.error);
 
       const nextAttachments = [...(form.attachments || []), uploaded].slice(0, 20);
-      const nextCvParsed = label === 'Original CV' ? true : form.cvParsed;
+      const nextCvParsed = label === 'Original CV' ? true : form.cv_parsed;
       const nextSourceFileName =
-        label === 'Original CV' && !form.sourceFileName ? uploaded.fileName : form.sourceFileName;
+        label === 'Original CV' && !form.source_file_name
+          ? uploaded.fileName
+          : form.source_file_name;
 
       const nextType = await updateCandidateAttachmentsAndFlags({
         ownerId,
@@ -474,15 +837,17 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         attachments: nextAttachments,
         cvParsed: nextCvParsed,
         sourceFileName: nextSourceFileName,
-        activitySummary: `Uploaded "${uploaded.fileName}" labeled "${label}" for ${mergedCand.fullName}`,
+        activitySummary: `Uploaded "${uploaded.fileName}" labeled "${label}" for ${mergedCand.full_name}`,
+        experienceCount: expRows.length,
       });
 
       setForm((prev) => ({
         ...prev,
         attachments: nextAttachments,
-        cvParsed: nextCvParsed,
-        sourceFileName: nextSourceFileName,
-        candidateType: nextType,
+        cv_parsed: nextCvParsed,
+        source_file_name: nextSourceFileName,
+        candidate_type: nextType,
+        qualified: nextType === 'Qualified',
       }));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to upload attachment.');
@@ -531,51 +896,164 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         });
       }
       const nextAttachments = (form.attachments || []).filter((item) => item.id !== att.id);
-      const stillHasFormatted = nextAttachments.some((item) => item.label === 'Formatted CV');
-      const stillHasSummary = nextAttachments.some((item) => item.label === 'Candidate Summary');
+      const stillHasFormatted = nextAttachments.some(
+        (item) => item.label === 'Formatted CV'
+      );
+      const stillHasSummary = nextAttachments.some(
+        (item) => item.label === 'Candidate Summary'
+      );
 
-      const nextFormattedGenerated =
-        att.label === 'Formatted CV' && !stillHasFormatted
-          ? false
-          : form.formattedResumeGenerated;
-      const nextSummaryGenerated =
-        att.label === 'Candidate Summary' && !stillHasSummary
-          ? false
-          : form.candidateSummaryGenerated;
-      const nextFormattedDoc =
-        att.label === 'Formatted CV' && !stillHasFormatted
-          ? { ...EMPTY_DOC_REF }
-          : form.formattedResumeDoc;
-      const nextSummaryDoc =
-        att.label === 'Candidate Summary' && !stillHasSummary
-          ? { ...EMPTY_DOC_REF }
-          : form.candidateSummaryDoc;
-
-      const nextType = await updateCandidateAttachmentsAndFlags({
-        ownerId,
-        candidate: mergedCand,
-        attachments: nextAttachments,
-        formattedResumeGenerated: nextFormattedGenerated,
-        candidateSummaryGenerated: nextSummaryGenerated,
-        formattedResumeDoc: nextFormattedDoc,
-        candidateSummaryDoc: nextSummaryDoc,
-        activitySummary: `Removed "${att.fileName}" (${att.label}) from ${mergedCand.fullName}`,
-      });
-
-      setForm((prev) => ({
-        ...prev,
-        attachments: nextAttachments,
-        formattedResumeGenerated: nextFormattedGenerated,
-        candidateSummaryGenerated: nextSummaryGenerated,
-        formattedResumeDoc: nextFormattedDoc,
-        candidateSummaryDoc: nextSummaryDoc,
-        candidateType: nextType,
-      }));
+      if (att.label === 'Formatted CV' && !stillHasFormatted) {
+        const res = await updateCandidateDocumentSlot({
+          ownerId,
+          candidate: { ...mergedCand, attachments: nextAttachments },
+          slot: 'formatted_resume',
+          docRef: { ...EMPTY_DOC_REF },
+          experienceCount: expRows.length,
+        });
+        setForm((prev) => ({
+          ...prev,
+          attachments: res.attachments,
+          formatted_resume_generated: false,
+          formatted_resume_doc: { ...EMPTY_DOC_REF },
+          candidate_type: res.candidateType,
+          qualified: res.candidateType === 'Qualified',
+        }));
+      } else if (att.label === 'Candidate Summary' && !stillHasSummary) {
+        const res = await updateCandidateDocumentSlot({
+          ownerId,
+          candidate: { ...mergedCand, attachments: nextAttachments },
+          slot: 'candidate_summary',
+          docRef: { ...EMPTY_DOC_REF },
+          experienceCount: expRows.length,
+        });
+        setForm((prev) => ({
+          ...prev,
+          attachments: res.attachments,
+          candidate_summary_generated: false,
+          candidate_summary_doc: { ...EMPTY_DOC_REF },
+          candidate_type: res.candidateType,
+          qualified: res.candidateType === 'Qualified',
+        }));
+      } else {
+        const nextType = await updateCandidateAttachmentsAndFlags({
+          ownerId,
+          candidate: mergedCand,
+          attachments: nextAttachments,
+          activitySummary: `Removed "${att.fileName}" (${att.label}) from ${mergedCand.full_name}`,
+          experienceCount: expRows.length,
+        });
+        setForm((prev) => ({
+          ...prev,
+          attachments: nextAttachments,
+          candidate_type: nextType,
+          qualified: nextType === 'Qualified',
+        }));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to remove attachment.');
     } finally {
       setUploadingAttachment(false);
     }
+  };
+
+  // Applications & Interviews
+  const handleCreateApplication = async () => {
+    if (!candidate || !applyJobId) return;
+    setCreatingApp(true);
+    try {
+      const targetJob = jobs.find((j) => j.id === applyJobId);
+      await createApplicationRecord(ownerId, {
+        job_id: applyJobId,
+        candidate_id: candidate.id,
+        stage: applyStage,
+        status: 'Active',
+        notes: applyNotes.trim() || `Added to ${targetJob?.title || 'job'}`,
+        client_id: targetJob?.client_id || null,
+      });
+      setApplyJobId('');
+      setApplyNotes('');
+      const refreshed = await fetchApplicationsByCandidate(ownerId, candidate.id);
+      setLocalApps(refreshed);
+    } finally {
+      setCreatingApp(false);
+    }
+  };
+
+  const handleExpandInterviews = async (applicationId: string) => {
+    if (expandedAppId === applicationId) {
+      setExpandedAppId(null);
+      return;
+    }
+    setExpandedAppId(applicationId);
+    if (!interviewsByAppId[applicationId]) {
+      setLoadingInterviewsId(applicationId);
+      try {
+        const rows = await fetchInterviewsByApplication(ownerId, applicationId);
+        setInterviewsByAppId((prev) => ({ ...prev, [applicationId]: rows }));
+      } finally {
+        setLoadingInterviewsId(null);
+      }
+    }
+  };
+
+  const handleAddInterview = async (applicationId: string) => {
+    if (!newIntScheduledAt) return;
+    setSavingInterview(true);
+    try {
+      await createInterviewRecord(ownerId, {
+        application_id: applicationId,
+        scheduled_at: newIntScheduledAt,
+        format: newIntFormat,
+        interviewer_names: newIntInterviewers.trim() || 'Hiring Team',
+        feedback: '',
+        outcome: 'Scheduled',
+      });
+      setNewIntInterviewers('');
+      const rows = await fetchInterviewsByApplication(ownerId, applicationId);
+      setInterviewsByAppId((prev) => ({ ...prev, [applicationId]: rows }));
+    } finally {
+      setSavingInterview(false);
+    }
+  };
+
+  const handleDeleteInterview = async (applicationId: string, interviewId: string) => {
+    await deleteInterviewRecord(ownerId, interviewId);
+    setInterviewsByAppId((prev) => ({
+      ...prev,
+      [applicationId]: (prev[applicationId] || []).filter((i) => i.id !== interviewId),
+    }));
+  };
+
+  // Notes
+  const handleAddNote = async () => {
+    if (!candidate || !noteContent.trim()) return;
+    setSavingNote(true);
+    try {
+      await createNoteRecord(ownerId, {
+        owner_name: form.technical_recruiter || 'Recruiter',
+        note_type: noteType,
+        content: noteContent.trim(),
+        module: 'Candidates',
+        parent_id: candidate.id,
+        candidate_id: candidate.id,
+        client_id: null,
+        contact_id: null,
+        job_id: null,
+        interview_id: null,
+        created_by: form.technical_recruiter || 'Recruiter',
+      });
+      setNoteContent('');
+      const refreshed = await fetchNotesByEntity(ownerId, 'candidate_id', candidate.id);
+      setNoteRows(refreshed);
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const handleDeleteNote = async (noteId: string) => {
+    await deleteNoteRecord(noteId);
+    setNoteRows((prev) => prev.filter((n) => n.id !== noteId));
   };
 
   const handleSubmitToClientClick = async () => {
@@ -584,8 +1062,12 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     setSaving(true);
     setError(null);
     try {
-      const committedType = await updateCandidateRecord(ownerId, candidate.id, liveCandidateInput);
-      onSubmitToClient({ ...merged, candidateType: committedType });
+      await updateCandidateRecord(ownerId, candidate.id, liveCandidateInput, expRows.length);
+      onSubmitToClient({
+        ...merged,
+        candidate_type: liveQualification.candidateType,
+        qualified: liveQualification.allQualified,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to prepare submission.');
     } finally {
@@ -594,20 +1076,23 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   };
 
   const handleChecklistStepClick = (step: QualificationStepKey) => {
-    if (step === 'qna') {
+    if (step === 'personal_and_comp') {
       setActiveTab('profile');
       return;
     }
-    if (step === 'original_cv') setSelectedAttachmentLabel('Original CV');
-    if (step === 'id_doc') setSelectedAttachmentLabel('ID');
-    if (step === 'formatted_resume') setSelectedAttachmentLabel('Formatted CV');
-    if (step === 'candidate_summary') setSelectedAttachmentLabel('Candidate Summary');
+    if (step === 'work_history') {
+      setActiveTab('experience');
+      return;
+    }
+    if (step === 'cv_attachment') setSelectedAttachmentLabel('Original CV');
+    if (step === 'id_or_passport') setSelectedAttachmentLabel('ID');
+    if (step === 'documents_ready') setSelectedAttachmentLabel('Formatted CV');
     setActiveTab('documents');
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.fullName.trim()) {
+    if (!computedFullName) {
       setError('Candidate full name is required.');
       return;
     }
@@ -615,15 +1100,69 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     setError(null);
     try {
       const payload: CandidateInput = {
-        ...form,
-        skills: liveSkills,
-        certifications: liveCerts,
-        languages: liveLangs,
+        ...liveCandidateInput,
       };
       if (candidate) {
-        await updateCandidateRecord(ownerId, candidate.id, payload);
+        await updateCandidateRecord(ownerId, candidate.id, payload, expRows.length);
+        // Persist any inline edits to experience & education
+        await Promise.all([
+          ...expRows.map((row) =>
+            updateCandidateExperienceRecord(ownerId, row.id, {
+              candidate_id: candidate.id,
+              job_title: row.job_title,
+              company: row.company,
+              start_date: row.start_date,
+              end_date: row.end_date,
+              is_current: row.is_current,
+              summary: row.summary,
+              industry: row.industry,
+              anonymized_summary: row.anonymized_summary,
+            })
+          ),
+          ...eduRows.map((row) =>
+            updateCandidateEducationRecord(ownerId, row.id, {
+              candidate_id: candidate.id,
+              degree: row.degree,
+              major: row.major,
+              start_date: row.start_date,
+              end_date: row.end_date,
+              institution: row.institution,
+              currently_pursuing: row.currently_pursuing,
+            })
+          ),
+        ]);
       } else {
-        await createCandidateRecord(ownerId, payload);
+        const newId = await createCandidateRecord(ownerId, payload, draftExpRows.length);
+        await Promise.all([
+          ...draftExpRows
+            .filter((r) => r.job_title.trim() || r.company.trim() || r.summary.trim())
+            .map((r) =>
+              createCandidateExperienceRecord(ownerId, {
+                candidate_id: newId,
+                job_title: r.job_title,
+                company: r.company,
+                start_date: r.start_date,
+                end_date: r.end_date,
+                is_current: r.is_current,
+                summary: r.summary,
+                industry: r.industry,
+                anonymized_summary: r.anonymized_summary,
+              })
+            ),
+          ...draftEduRows
+            .filter((r) => r.institution.trim() || r.degree.trim())
+            .map((r) =>
+              createCandidateEducationRecord(ownerId, {
+                candidate_id: newId,
+                degree: r.degree,
+                major: r.major,
+                start_date: r.start_date,
+                end_date: r.end_date,
+                institution: r.institution,
+                currently_pursuing: r.currently_pursuing,
+              })
+            ),
+        ]);
       }
       onClose();
     } catch (err) {
@@ -637,7 +1176,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     if (!candidate) return;
     setSaving(true);
     try {
-      await deleteCandidateRecord(candidate.id);
+      await deleteCandidateRecord(ownerId, candidate.id);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete candidate.');
@@ -647,9 +1186,14 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
   const tabs: { id: DrawerTab; label: string }[] = [
     { id: 'profile', label: 'Profile & Compliance' },
-    { id: 'experience', label: 'Experience & AI Redaction' },
-    { id: 'documents', label: `Documents & Attachments (${form.attachments?.length || 0})` },
-    { id: 'submissions', label: `Submissions (${candidateSubmissions.length})` },
+    { id: 'experience', label: `Experience (${activeExpCount})` },
+    {
+      id: 'education',
+      label: `Education (${candidate ? eduRows.length : draftEduRows.length})`,
+    },
+    { id: 'applications', label: `Applications (${mergedApps.length})` },
+    { id: 'documents', label: `Documents (${form.attachments?.length || 0})` },
+    { id: 'notes', label: `Notes (${noteRows.length})` },
   ];
 
   const isSubmissionUnlocked = Boolean(candidate && liveQualification.allQualified);
@@ -664,10 +1208,10 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
               <h2 className="text-lg font-semibold text-slate-900 truncate">
-                {candidate ? candidate.fullName : 'Add Candidate Profile'}
+                {candidate ? candidate.full_name : 'Add Candidate Profile'}
               </h2>
               <span className="text-xs font-mono-tabular text-blue-700 font-medium">
-                {form.candidateNumber}
+                {form.legacy_code}
               </span>
               <span
                 className={`text-xs font-semibold ${
@@ -679,9 +1223,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             </div>
             <p className="text-xs text-slate-500 mt-0.5 truncate">
               {[
-                form.currentTitle || 'No title',
-                formatRand(form.currentSalary, form.salaryFrequency),
-                form.noticePeriod || 'Notice not set',
+                form.current_job_title || 'No title',
+                formatRand(form.current_salary, form.salary_frequency || ''),
+                form.notice_period || 'Notice not set',
               ].join(' · ')}
             </p>
           </div>
@@ -690,8 +1234,12 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
               <button
                 type="button"
                 disabled={!isSubmissionUnlocked || saving}
-                title={isSubmissionUnlocked ? 'Submit qualified candidate to a Client or Lead' : SUBMISSION_LOCK_TOOLTIP}
-                onClick={handleSubmitToClientClick}
+                title={
+                  isSubmissionUnlocked
+                    ? 'Submit qualified candidate to a Client or Lead'
+                    : SUBMISSION_LOCK_TOOLTIP
+                }
+                onClick={() => void handleSubmitToClientClick()}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -719,13 +1267,12 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           </div>
         </div>
 
-        {/* Horizontal 5-Item Qualification Checklist Banner */}
         <QualificationChecklistBanner
           candidate={liveCandidateInput}
+          experienceCount={activeExpCount}
           onStepClick={handleChecklistStepClick}
         />
 
-        {/* Drawer Tabs */}
         <div className="px-6 pt-2 border-b border-slate-200 flex items-center gap-1 overflow-x-auto bg-slate-50/70">
           {tabs.map((tab) => (
             <button
@@ -749,20 +1296,26 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             <div className="space-y-6">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pb-5 border-b border-slate-200">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Candidate Number *</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Candidate Code *
+                  </label>
                   <input
                     type="text"
                     required
-                    value={form.candidateNumber}
-                    onChange={(e) => setForm({ ...form, candidateNumber: e.target.value })}
+                    value={form.legacy_code}
+                    onChange={(e) => setForm({ ...form, legacy_code: e.target.value })}
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">ATS Stage</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    ATS Stage
+                  </label>
                   <select
-                    value={form.stage}
-                    onChange={(e) => setForm({ ...form, stage: e.target.value as CandidateStage })}
+                    value={form.candidate_stage}
+                    onChange={(e) =>
+                      setForm({ ...form, candidate_stage: e.target.value as CandidateStage })
+                    }
                     className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
                   >
                     {CANDIDATE_STAGES.map((st) => (
@@ -773,73 +1326,105 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Assigned Job</label>
-                  <select
-                    value={form.assignedJobId}
-                    onChange={(e) => handleJobChange(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
-                  >
-                    <option value="">Unassigned</option>
-                    {jobs.map((job) => (
-                      <option key={job.id} value={job.id}>
-                        {job.title} ({job.clientName})
-                      </option>
-                    ))}
-                  </select>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Technical Recruiter
+                  </label>
+                  <input
+                    type="text"
+                    value={form.technical_recruiter}
+                    onChange={(e) =>
+                      setForm({ ...form, technical_recruiter: e.target.value })
+                    }
+                    placeholder="Recruiter name"
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  />
                 </div>
               </div>
 
-              {/* Contact & Links */}
               <div>
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-3">
-                  Contact & Online Profiles
+                  Identity, Contact &amp; Online Profiles
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Full Name *</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Full Name *
+                    </label>
                     <input
                       type="text"
                       required
-                      value={form.fullName}
-                      onChange={(e) => setForm({ ...form, fullName: e.target.value })}
-                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Current Job Title</label>
-                    <input
-                      type="text"
-                      value={form.currentTitle}
-                      onChange={(e) => setForm({ ...form, currentTitle: e.target.value })}
+                      value={form.full_name}
+                      onChange={(e) => setForm({ ...form, full_name: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      WhatsApp / Mobile Number
+                      Current Job Title
+                    </label>
+                    <input
+                      type="text"
+                      value={form.current_job_title}
+                      onChange={(e) =>
+                        setForm({ ...form, current_job_title: e.target.value })
+                      }
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Current Employer
+                    </label>
+                    <input
+                      type="text"
+                      value={form.current_employer}
+                      onChange={(e) =>
+                        setForm({ ...form, current_employer: e.target.value })
+                      }
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Highest Qualification
+                    </label>
+                    <input
+                      type="text"
+                      value={form.highest_qualification}
+                      onChange={(e) =>
+                        setForm({ ...form, highest_qualification: e.target.value })
+                      }
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Mobile / WhatsApp
                     </label>
                     <input
                       type="text"
                       placeholder="+27 82 000 0000"
-                      value={form.whatsappPhone}
-                      onChange={(e) => setForm({ ...form, whatsappPhone: e.target.value })}
+                      value={form.mobile}
+                      onChange={(e) => setForm({ ...form, mobile: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Second Contact Number
+                      Phone (Secondary)
                     </label>
                     <input
                       type="text"
                       placeholder="+27 11 000 0000"
-                      value={form.secondPhone}
-                      onChange={(e) => setForm({ ...form, secondPhone: e.target.value })}
+                      value={form.phone}
+                      onChange={(e) => setForm({ ...form, phone: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Email Address</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Email Address
+                    </label>
                     <input
                       type="email"
                       value={form.email}
@@ -848,49 +1433,55 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">GitHub Page</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Secondary Email
+                    </label>
                     <input
-                      type="text"
-                      placeholder="https://github.com/username"
-                      value={form.githubUrl}
-                      onChange={(e) => setForm({ ...form, githubUrl: e.target.value })}
+                      type="email"
+                      value={form.secondary_email}
+                      onChange={(e) => setForm({ ...form, secondary_email: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">LinkedIn Profile</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      LinkedIn URL
+                    </label>
                     <input
                       type="text"
                       placeholder="https://linkedin.com/in/..."
-                      value={form.linkedinUrl}
-                      onChange={(e) => setForm({ ...form, linkedinUrl: e.target.value })}
+                      value={form.linkedin_url}
+                      onChange={(e) => setForm({ ...form, linkedin_url: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Portfolio URL</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      SharePoint / Portfolio URL
+                    </label>
                     <input
                       type="text"
-                      value={form.portfolioUrl}
-                      onChange={(e) => setForm({ ...form, portfolioUrl: e.target.value })}
+                      value={form.sharepoint_url}
+                      onChange={(e) => setForm({ ...form, sharepoint_url: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                     />
                   </div>
                 </div>
               </div>
 
-              {/* Location & Citizenship / IDs */}
               <div className="pt-4 border-t border-slate-200">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-3">
-                  Location & Personal Compliance
+                  Location &amp; Personal Compliance
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Suburb</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Street / Suburb
+                    </label>
                     <input
                       type="text"
-                      value={form.suburb}
-                      onChange={(e) => setForm({ ...form, suburb: e.target.value })}
+                      value={form.street}
+                      onChange={(e) => setForm({ ...form, street: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                     />
                   </div>
@@ -904,16 +1495,43 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">State / Province</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      State / Province
+                    </label>
                     <input
                       type="text"
-                      value={form.state}
-                      onChange={(e) => setForm({ ...form, state: e.target.value })}
+                      value={form.state_province}
+                      onChange={(e) => setForm({ ...form, state_province: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Citizenship</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Current Location Display
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Sandton, Johannesburg"
+                      value={form.current_location}
+                      onChange={(e) => setForm({ ...form, current_location: e.target.value })}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Country
+                    </label>
+                    <input
+                      type="text"
+                      value={form.country}
+                      onChange={(e) => setForm({ ...form, country: e.target.value })}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Citizenship
+                    </label>
                     <input
                       type="text"
                       placeholder="e.g. South African"
@@ -923,22 +1541,39 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">ID Number</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      ID Number
+                    </label>
                     <input
                       type="text"
-                      value={form.idNumber}
-                      onChange={(e) => setForm({ ...form, idNumber: e.target.value })}
+                      value={form.id_number}
+                      onChange={(e) => setForm({ ...form, id_number: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Date of Birth</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Date of Birth
+                    </label>
                     <input
                       type="date"
-                      value={form.dateOfBirth}
-                      onChange={(e) => setForm({ ...form, dateOfBirth: e.target.value })}
+                      value={form.date_of_birth}
+                      onChange={(e) => setForm({ ...form, date_of_birth: e.target.value })}
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
                     />
+                  </div>
+                  <div className="flex items-end pb-2">
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={form.open_to_relocation}
+                        onChange={(e) =>
+                          setForm({ ...form, open_to_relocation: e.target.checked })
+                        }
+                        className="rounded border-slate-300 text-blue-700"
+                      />
+                      <span>Open to Relocation</span>
+                    </label>
                   </div>
                   {isNonSaCitizen && (
                     <div className="sm:col-span-3">
@@ -947,8 +1582,10 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       </label>
                       <input
                         type="text"
-                        value={form.passportNumber}
-                        onChange={(e) => setForm({ ...form, passportNumber: e.target.value })}
+                        value={form.passport_number}
+                        onChange={(e) =>
+                          setForm({ ...form, passport_number: e.target.value })
+                        }
                         placeholder="Passport number..."
                         className="w-full px-3 py-2 text-sm border border-amber-300 bg-amber-50/40 rounded-lg font-mono-tabular"
                       />
@@ -957,10 +1594,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                 </div>
               </div>
 
-              {/* Notice Period & Rand Salary */}
               <div className="pt-4 border-t border-slate-200">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-3">
-                  Availability & Remuneration (ZAR)
+                  Availability &amp; Remuneration ({form.currency || 'ZAR'})
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
@@ -968,13 +1604,13 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       Notice Period (Quick Select)
                     </label>
                     <div className="grid grid-cols-2 gap-1.5">
-                      {NOTICE_PERIOD_OPTIONS.map((opt) => (
+                      {NOTICE_PERIOD_OPTIONS.filter(Boolean).map((opt) => (
                         <button
                           key={opt}
                           type="button"
-                          onClick={() => setForm({ ...form, noticePeriod: opt })}
+                          onClick={() => setForm({ ...form, notice_period: opt })}
                           className={`px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors text-left ${
-                            form.noticePeriod === opt
+                            form.notice_period === opt
                               ? 'bg-blue-50 border-blue-600 text-blue-800'
                               : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                           }`}
@@ -987,7 +1623,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                   <div className="space-y-3">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Current Salary in Rand (R) & Frequency
+                        Current Salary &amp; Frequency
                       </label>
                       <div className="flex gap-2">
                         <div className="relative flex-1">
@@ -997,58 +1633,85 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                           <input
                             type="number"
                             min={0}
-                            value={form.currentSalary || ''}
+                            value={form.current_salary || ''}
                             onChange={(e) =>
-                              setForm({ ...form, currentSalary: Number(e.target.value) || 0 })
+                              setForm({
+                                ...form,
+                                current_salary: Number(e.target.value) || 0,
+                              })
                             }
                             className="w-full pl-7 pr-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
                           />
                         </div>
                         <select
-                          value={form.salaryFrequency}
+                          value={form.salary_frequency || ''}
                           onChange={(e) =>
                             setForm({
                               ...form,
-                              salaryFrequency: e.target.value as SalaryFrequencyOption,
+                              salary_frequency: e.target.value as SalaryFrequencyOption,
                             })
                           }
-                          className="w-32 px-2.5 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg"
+                          className="w-36 px-2.5 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg"
                         >
-                          <option value="">Select...</option>
-                          <option value="Per Month">Per Month (Perm)</option>
-                          <option value="Per Hour">Per Hour (Contractor)</option>
+                          <option value="">Frequency...</option>
+                          <option value="Per Month">Per Month</option>
+                          <option value="Per Hour">Per Hour</option>
+                          <option value="Per Annum">Per Annum</option>
                         </select>
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-3 gap-2">
                       <div>
                         <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Desired Compensation
+                          Expected Salary
                         </label>
                         <input
-                          type="text"
-                          placeholder="e.g. R 105k / mo"
-                          value={form.desiredCompensation}
+                          type="number"
+                          min={0}
+                          value={form.expected_salary || ''}
                           onChange={(e) =>
-                            setForm({ ...form, desiredCompensation: e.target.value })
+                            setForm({
+                              ...form,
+                              expected_salary: Number(e.target.value) || 0,
+                            })
                           }
-                          className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg"
+                          className="w-full px-2.5 py-1.5 text-sm border border-slate-200 rounded-lg font-mono-tabular"
                         />
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Years Experience
+                          Expected Rate
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={form.expected_rate || ''}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              expected_rate: Number(e.target.value) || 0,
+                            })
+                          }
+                          className="w-full px-2.5 py-1.5 text-sm border border-slate-200 rounded-lg font-mono-tabular"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Years Exp
                         </label>
                         <input
                           type="number"
                           min={0}
                           max={70}
                           step={0.5}
-                          value={form.yearsExperience}
+                          value={form.experience_years}
                           onChange={(e) =>
-                            setForm({ ...form, yearsExperience: Number(e.target.value) || 0 })
+                            setForm({
+                              ...form,
+                              experience_years: Number(e.target.value) || 0,
+                            })
                           }
-                          className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg font-mono-tabular"
+                          className="w-full px-2.5 py-1.5 text-sm border border-slate-200 rounded-lg font-mono-tabular"
                         />
                       </div>
                     </div>
@@ -1056,11 +1719,10 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                 </div>
               </div>
 
-              {/* Skills & Notes */}
               <div className="space-y-4 pt-4 border-t border-slate-200">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Skills (comma-separated, max 30)
+                    Skill Set (comma-separated)
                   </label>
                   <input
                     type="text"
@@ -1068,6 +1730,34 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     onChange={(e) => setSkillsInput(e.target.value)}
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                   />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Top Technical Skills
+                    </label>
+                    <input
+                      type="text"
+                      value={form.top_technical_skills}
+                      onChange={(e) =>
+                        setForm({ ...form, top_technical_skills: e.target.value })
+                      }
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Technologies &amp; Tools
+                    </label>
+                    <input
+                      type="text"
+                      value={form.technologies_tools}
+                      onChange={(e) =>
+                        setForm({ ...form, technologies_tools: e.target.value })
+                      }
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                  </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
@@ -1093,34 +1783,117 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     />
                   </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Internal Recruiter Notes
+              </div>
+
+              {/* Screening Approvals & IKM Flags */}
+              <div className="pt-4 border-t border-slate-200 space-y-3">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  Recruiter Flags, Approvals &amp; Technical Assessment
+                </h3>
+                <div className="flex flex-wrap gap-4 text-xs text-slate-700">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.is_active}
+                      onChange={(e) => setForm({ ...form, is_active: e.target.checked })}
+                    />
+                    <span>Active</span>
                   </label>
-                  <textarea
-                    rows={3}
-                    value={form.recruiterNotes}
-                    onChange={(e) => setForm({ ...form, recruiterNotes: e.target.value })}
-                    placeholder="Screening notes, visa status, interview feedback..."
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                  />
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.is_hot}
+                      onChange={(e) => setForm({ ...form, is_hot: e.target.checked })}
+                    />
+                    <span>Hot</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.sent_to_recruitment_lead}
+                      onChange={(e) =>
+                        setForm({ ...form, sent_to_recruitment_lead: e.target.checked })
+                      }
+                    />
+                    <span>Sent to RL</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.sent_to_technical_lead}
+                      onChange={(e) =>
+                        setForm({ ...form, sent_to_technical_lead: e.target.checked })
+                      }
+                    />
+                    <span>Sent to TL</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.tl_approved}
+                      onChange={(e) => setForm({ ...form, tl_approved: e.target.checked })}
+                    />
+                    <span>TL Approved</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.rl_approved}
+                      onChange={(e) => setForm({ ...form, rl_approved: e.target.checked })}
+                    />
+                    <span>RL Approved</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.ikm_tested}
+                      onChange={(e) => setForm({ ...form, ikm_tested: e.target.checked })}
+                    />
+                    <span>IKM Tested</span>
+                  </label>
                 </div>
+
+                {form.ikm_tested && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <input
+                      type="text"
+                      placeholder="IKM 1 Subject"
+                      value={form.ikm_1_subject}
+                      onChange={(e) => setForm({ ...form, ikm_1_subject: e.target.value })}
+                      className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                    />
+                    <input
+                      type="text"
+                      placeholder="IKM 1 Score"
+                      value={form.ikm_1_score}
+                      onChange={(e) => setForm({ ...form, ikm_1_score: e.target.value })}
+                      className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular"
+                    />
+                    <input
+                      type="text"
+                      placeholder="IKM 1 Percentile"
+                      value={form.ikm_1_percentile}
+                      onChange={(e) => setForm({ ...form, ikm_1_percentile: e.target.value })}
+                      className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular"
+                    />
+                  </div>
+                )}
               </div>
             </div>
           )}
 
-          {/* TAB 2: EXPERIENCE & AI ANONYMIZATION */}
+          {/* TAB 2: EXPERIENCE HISTORY (candidate_experience table) */}
           {activeTab === 'experience' && (
             <div className="space-y-6">
               <div className="grid grid-cols-1 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Executive Summary (Used in Formatted Resume)
+                    Candidate Summary (Used in Formatted Resume)
                   </label>
                   <textarea
                     rows={3}
-                    value={form.summary}
-                    onChange={(e) => setForm({ ...form, summary: e.target.value })}
+                    value={form.candidate_summary}
+                    onChange={(e) => setForm({ ...form, candidate_summary: e.target.value })}
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                   />
                 </div>
@@ -1130,8 +1903,8 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                   </label>
                   <textarea
                     rows={3}
-                    value={form.speculativePitch}
-                    onChange={(e) => setForm({ ...form, speculativePitch: e.target.value })}
+                    value={form.speculative_pitch || ''}
+                    onChange={(e) => setForm({ ...form, speculative_pitch: e.target.value })}
                     placeholder="Third-person anonymized pitch stripping candidate name and employer names..."
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-blue-50/20"
                   />
@@ -1140,12 +1913,17 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
               <div className="space-y-3 pt-4 border-t border-slate-200">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Work History & Per-Employer Anonymized Summaries
-                  </h3>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      Experience History (`candidate_experience`)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Linked via FK `candidate_id` with full &amp; anonymized summaries.
+                    </p>
+                  </div>
                   <button
                     type="button"
-                    onClick={addWorkEntry}
+                    onClick={() => void handleAddExpRow()}
                     className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap shrink-0"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -1153,137 +1931,731 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                   </button>
                 </div>
 
-                {form.workHistory.map((item, idx) => (
-                  <div key={idx} className="p-4 border border-slate-200 rounded-lg space-y-3 bg-slate-50/50">
-                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-                      <input
-                        type="text"
-                        placeholder="Role Title"
-                        value={item.role}
-                        onChange={(e) => updateWorkEntry(idx, { role: e.target.value })}
-                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
-                      />
-                      <input
-                        type="text"
-                        placeholder="Company (Redacted in Summary)"
-                        value={item.company}
-                        onChange={(e) => updateWorkEntry(idx, { company: e.target.value })}
-                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
-                      />
-                      <input
-                        type="text"
-                        placeholder="Employer Industry"
-                        value={item.industry}
-                        onChange={(e) => updateWorkEntry(idx, { industry: e.target.value })}
-                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
-                      />
-                      <div className="flex items-center gap-1.5">
+                {loadingChildren ? (
+                  <div className="py-6 text-center text-xs text-slate-500">
+                    <Loader2 className="w-4 h-4 animate-spin inline mr-1.5" />
+                    Loading experience records...
+                  </div>
+                ) : (candidate ? expRows : draftExpRows).length === 0 ? (
+                  <div className="p-6 text-center border border-slate-200 rounded-xl bg-slate-50/50 text-xs text-slate-500">
+                    No experience entries recorded yet. Click Add Role or import via CSV.
+                  </div>
+                ) : candidate ? (
+                  expRows.map((item) => (
+                    <div
+                      key={item.id}
+                      className="p-4 border border-slate-200 rounded-lg space-y-3 bg-slate-50/50"
+                    >
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
                         <input
                           type="text"
-                          placeholder="2021 – Present"
-                          value={item.period}
-                          onChange={(e) => updateWorkEntry(idx, { period: e.target.value })}
-                          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular"
+                          placeholder="Occupation / Job Title"
+                          value={item.job_title}
+                          onChange={(e) =>
+                            setExpRows((prev) =>
+                              prev.map((r) =>
+                                r.id === item.id ? { ...r, job_title: e.target.value } : r
+                              )
+                            )
+                          }
+                          className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
                         />
+                        <input
+                          type="text"
+                          placeholder="Company"
+                          value={item.company}
+                          onChange={(e) =>
+                            setExpRows((prev) =>
+                              prev.map((r) =>
+                                r.id === item.id ? { ...r, company: e.target.value } : r
+                              )
+                            )
+                          }
+                          className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Start Date (From)"
+                          value={item.start_date}
+                          onChange={(e) =>
+                            setExpRows((prev) =>
+                              prev.map((r) =>
+                                r.id === item.id ? { ...r, start_date: e.target.value } : r
+                              )
+                            )
+                          }
+                          className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular"
+                        />
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            placeholder={item.is_current ? 'Present' : 'End Date (To)'}
+                            value={item.is_current ? 'Present' : item.end_date}
+                            disabled={item.is_current}
+                            onChange={(e) =>
+                              setExpRows((prev) =>
+                                prev.map((r) =>
+                                  r.id === item.id ? { ...r, end_date: e.target.value } : r
+                                )
+                              )
+                            }
+                            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular disabled:bg-slate-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoveExpRow(item.id)}
+                            aria-label="Remove role"
+                            className="p-1.5 text-slate-400 hover:text-red-600"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={item.is_current}
+                            onChange={(e) =>
+                              setExpRows((prev) =>
+                                prev.map((r) =>
+                                  r.id === item.id
+                                    ? { ...r, is_current: e.target.checked }
+                                    : r
+                                )
+                              )
+                            }
+                          />
+                          <span>Currently work here</span>
+                        </label>
                         <button
                           type="button"
-                          onClick={() => removeWorkEntry(idx)}
-                          aria-label="Remove role"
-                          className="p-1.5 text-slate-400 hover:text-red-600"
+                          onClick={() => void handleSaveExpRow(item)}
+                          className="text-blue-700 hover:text-blue-800 font-medium"
+                        >
+                          Save Row
+                        </button>
+                      </div>
+                      <textarea
+                        rows={2}
+                        placeholder="Role responsibilities and achievements..."
+                        value={item.summary}
+                        onChange={(e) =>
+                          setExpRows((prev) =>
+                            prev.map((r) =>
+                              r.id === item.id ? { ...r, summary: e.target.value } : r
+                            )
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                      <textarea
+                        rows={2}
+                        placeholder="Anonymized experience summary (no company or personal names)..."
+                        value={item.anonymized_summary || ''}
+                        onChange={(e) =>
+                          setExpRows((prev) =>
+                            prev.map((r) =>
+                              r.id === item.id
+                                ? { ...r, anonymized_summary: e.target.value }
+                                : r
+                            )
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-blue-200 rounded-md"
+                      />
+                    </div>
+                  ))
+                ) : (
+                  draftExpRows.map((item) => (
+                    <div
+                      key={item.id}
+                      className="p-4 border border-slate-200 rounded-lg space-y-2.5 bg-slate-50/50"
+                    >
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                        <input
+                          type="text"
+                          placeholder="Job Title"
+                          value={item.job_title}
+                          onChange={(e) =>
+                            setDraftExpRows((prev) =>
+                              prev.map((r) =>
+                                r.id === item.id ? { ...r, job_title: e.target.value } : r
+                              )
+                            )
+                          }
+                          className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Company"
+                          value={item.company}
+                          onChange={(e) =>
+                            setDraftExpRows((prev) =>
+                              prev.map((r) =>
+                                r.id === item.id ? { ...r, company: e.target.value } : r
+                              )
+                            )
+                          }
+                          className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Start Date"
+                          value={item.start_date}
+                          onChange={(e) =>
+                            setDraftExpRows((prev) =>
+                              prev.map((r) =>
+                                r.id === item.id ? { ...r, start_date: e.target.value } : r
+                              )
+                            )
+                          }
+                          className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular"
+                        />
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            placeholder="End Date"
+                            value={item.end_date}
+                            onChange={(e) =>
+                              setDraftExpRows((prev) =>
+                                prev.map((r) =>
+                                  r.id === item.id ? { ...r, end_date: e.target.value } : r
+                                )
+                              )
+                            }
+                            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoveExpRow(item.id)}
+                            className="p-1.5 text-slate-400 hover:text-red-600"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <textarea
+                        rows={2}
+                        placeholder="Summary..."
+                        value={item.summary}
+                        onChange={(e) =>
+                          setDraftExpRows((prev) =>
+                            prev.map((r) =>
+                              r.id === item.id ? { ...r, summary: e.target.value } : r
+                            )
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: EDUCATION HISTORY (candidate_education table) */}
+          {activeTab === 'education' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Education History (`candidate_education`)
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Academic degrees, majors, and institutions linked by `candidate_id`.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleAddEduRow()}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Education
+                </button>
+              </div>
+
+              {(candidate ? eduRows : draftEduRows).length === 0 ? (
+                <div className="p-8 text-center border border-slate-200 rounded-xl bg-slate-50/50">
+                  <GraduationCap className="w-6 h-6 text-slate-300 mx-auto mb-2" />
+                  <p className="text-xs text-slate-500">
+                    No education entries linked to this candidate yet.
+                  </p>
+                </div>
+              ) : candidate ? (
+                eduRows.map((edu) => (
+                  <div
+                    key={edu.id}
+                    className="p-4 border border-slate-200 rounded-lg space-y-2.5 bg-slate-50/50"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <input
+                        type="text"
+                        placeholder="Institution / School"
+                        value={edu.institution}
+                        onChange={(e) =>
+                          setEduRows((prev) =>
+                            prev.map((r) =>
+                              r.id === edu.id ? { ...r, institution: e.target.value } : r
+                            )
+                          )
+                        }
+                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Degree (e.g. BSc Honours)"
+                        value={edu.degree}
+                        onChange={(e) =>
+                          setEduRows((prev) =>
+                            prev.map((r) =>
+                              r.id === edu.id ? { ...r, degree: e.target.value } : r
+                            )
+                          )
+                        }
+                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Major / Department"
+                        value={edu.major}
+                        onChange={(e) =>
+                          setEduRows((prev) =>
+                            prev.map((r) =>
+                              r.id === edu.id ? { ...r, major: e.target.value } : r
+                            )
+                          )
+                        }
+                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
+                      <input
+                        type="text"
+                        placeholder="Start Date"
+                        value={edu.start_date}
+                        onChange={(e) =>
+                          setEduRows((prev) =>
+                            prev.map((r) =>
+                              r.id === edu.id ? { ...r, start_date: e.target.value } : r
+                            )
+                          )
+                        }
+                        className="w-28 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular"
+                      />
+                      <input
+                        type="text"
+                        placeholder={edu.currently_pursuing ? 'In Progress' : 'End Date'}
+                        value={edu.currently_pursuing ? 'In Progress' : edu.end_date}
+                        disabled={edu.currently_pursuing}
+                        onChange={(e) =>
+                          setEduRows((prev) =>
+                            prev.map((r) =>
+                              r.id === edu.id ? { ...r, end_date: e.target.value } : r
+                            )
+                          )
+                        }
+                        className="w-28 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular disabled:bg-slate-100"
+                      />
+                      <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={edu.currently_pursuing}
+                          onChange={(e) =>
+                            setEduRows((prev) =>
+                              prev.map((r) =>
+                                r.id === edu.id
+                                  ? { ...r, currently_pursuing: e.target.checked }
+                                  : r
+                              )
+                            )
+                          }
+                        />
+                        <span>Currently pursuing</span>
+                      </label>
+                      <div className="ml-auto flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveEduRow(edu)}
+                          className="text-blue-700 hover:text-blue-800 font-medium"
+                        >
+                          Save Row
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveEduRow(edu.id)}
+                          aria-label="Remove education"
+                          className="p-1 text-slate-400 hover:text-red-600"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                        Full Highlights (Formatted Resume)
-                      </label>
-                      <textarea
-                        rows={2}
-                        placeholder="Key achievements and responsibilities (one per line)"
-                        value={item.highlights}
-                        onChange={(e) => updateWorkEntry(idx, { highlights: e.target.value })}
-                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-blue-700 mb-1">
-                        AI Anonymized Experience Summary (No company or personal identifiers)
-                      </label>
-                      <textarea
-                        rows={2}
-                        placeholder="Discreet sector-based summary removing company & personal names..."
-                        value={item.anonymizedSummary}
-                        onChange={(e) => updateWorkEntry(idx, { anonymizedSummary: e.target.value })}
-                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-blue-200 rounded-md"
-                      />
-                    </div>
                   </div>
-                ))}
-              </div>
-
-              <div className="space-y-3 pt-4 border-t border-slate-200">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-900">Education</h3>
-                  <button
-                    type="button"
-                    onClick={addEducationEntry}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap shrink-0"
+                ))
+              ) : (
+                draftEduRows.map((edu) => (
+                  <div
+                    key={edu.id}
+                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-3 border border-slate-200 rounded-lg bg-slate-50/50"
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    Add Education
-                  </button>
-                </div>
-                {form.education.map((edu, idx) => (
-                  <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                     <input
                       type="text"
                       placeholder="Institution"
                       value={edu.institution}
-                      onChange={(e) => updateEducationEntry(idx, { institution: e.target.value })}
-                      className="sm:col-span-5 px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
+                      onChange={(e) =>
+                        setDraftEduRows((prev) =>
+                          prev.map((r) =>
+                            r.id === edu.id ? { ...r, institution: e.target.value } : r
+                          )
+                        )
+                      }
+                      className="sm:col-span-4 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
                     />
                     <input
                       type="text"
-                      placeholder="Degree / Field"
+                      placeholder="Degree"
                       value={edu.degree}
-                      onChange={(e) => updateEducationEntry(idx, { degree: e.target.value })}
-                      className="sm:col-span-5 px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
+                      onChange={(e) =>
+                        setDraftEduRows((prev) =>
+                          prev.map((r) =>
+                            r.id === edu.id ? { ...r, degree: e.target.value } : r
+                          )
+                        )
+                      }
+                      className="sm:col-span-3 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Major"
+                      value={edu.major}
+                      onChange={(e) =>
+                        setDraftEduRows((prev) =>
+                          prev.map((r) =>
+                            r.id === edu.id ? { ...r, major: e.target.value } : r
+                          )
+                        )
+                      }
+                      className="sm:col-span-3 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
                     />
                     <div className="sm:col-span-2 flex items-center gap-1">
                       <input
                         type="text"
                         placeholder="Year"
-                        value={edu.year}
-                        onChange={(e) => updateEducationEntry(idx, { year: e.target.value })}
-                        className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded-md font-mono-tabular"
+                        value={edu.end_date}
+                        onChange={(e) =>
+                          setDraftEduRows((prev) =>
+                            prev.map((r) =>
+                              r.id === edu.id ? { ...r, end_date: e.target.value } : r
+                            )
+                          )
+                        }
+                        className="w-full px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular"
                       />
                       <button
                         type="button"
-                        onClick={() => removeEducationEntry(idx)}
-                        aria-label="Remove education"
+                        onClick={() => void handleRemoveEduRow(edu.id)}
                         className="p-1 text-slate-400 hover:text-red-600"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
-                ))}
-              </div>
+                ))
+              )}
             </div>
           )}
 
-          {/* TAB 3: LABELED ATTACHMENTS & GENERATED DOCUMENTS */}
+          {/* TAB 4: APPLICATIONS & INTERVIEWS */}
+          {activeTab === 'applications' && (
+            <div className="space-y-5">
+              {!candidate ? (
+                <div className="p-6 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
+                  Save this candidate first to link them to Job Requisitions and schedule
+                  interviews.
+                </div>
+              ) : (
+                <>
+                  {/* Quick Link / Create Application */}
+                  <div className="p-4 border border-slate-200 rounded-xl bg-slate-50/70 space-y-3">
+                    <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                      <Briefcase className="w-3.5 h-3.5 text-blue-700" />
+                      Link Candidate to Job Requisition (`applications`)
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <select
+                        value={applyJobId}
+                        onChange={(e) => setApplyJobId(e.target.value)}
+                        className="sm:col-span-2 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                      >
+                        <option value="">Select Job Requisition...</option>
+                        {jobs.map((j) => (
+                          <option key={j.id} value={j.id}>
+                            {j.title} ({clientNameById.get(j.client_id) || 'Client'}) ·{' '}
+                            {j.status}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={applyStage}
+                        onChange={(e) => setApplyStage(e.target.value as ApplicationStage)}
+                        className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                      >
+                        {APPLICATION_STAGES.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={applyNotes}
+                        onChange={(e) => setApplyNotes(e.target.value)}
+                        placeholder="Application notes (optional)..."
+                        className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                      />
+                      <button
+                        type="button"
+                        disabled={!applyJobId || creatingApp}
+                        onClick={() => void handleCreateApplication()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        {creatingApp ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Plus className="w-3.5 h-3.5" />
+                        )}
+                        Link to Job
+                      </button>
+                    </div>
+                  </div>
+
+                  {mergedApps.length === 0 ? (
+                    <div className="p-8 text-center border border-slate-200 rounded-xl bg-slate-50/50">
+                      <p className="text-sm font-medium text-slate-900">
+                        No job applications recorded yet
+                      </p>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Link {candidate.full_name} to a job above or submit via a Job Workspace.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="border border-slate-200 rounded-xl overflow-hidden">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
+                            <th className="py-2.5 px-3">Job &amp; Client</th>
+                            <th className="py-2.5 px-3">Document / Notes</th>
+                            <th className="py-2.5 px-3">Applied</th>
+                            <th className="py-2.5 px-3">Stage</th>
+                            <th className="py-2.5 px-3 text-right">Interviews</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 text-xs">
+                          {mergedApps.map((app) => {
+                            const linkedJob = jobs.find((j) => j.id === app.job_id);
+                            const cName =
+                              (linkedJob && clientNameById.get(linkedJob.client_id)) ||
+                              (app.client_id && clientNameById.get(app.client_id)) ||
+                              'Client';
+                            const isExpanded = expandedAppId === app.id;
+                            const appInterviews = interviewsByAppId[app.id] || [];
+                            return (
+                              <React.Fragment key={app.id}>
+                                <tr className="hover:bg-slate-50/70">
+                                  <td className="py-3 px-3">
+                                    <div className="font-semibold text-slate-900">
+                                      {linkedJob?.title || app.job_id}
+                                    </div>
+                                    <div className="text-slate-500">{cName}</div>
+                                  </td>
+                                  <td className="py-3 px-3">
+                                    <div className="font-medium text-slate-800">
+                                      {app.attached_doc_type === 'candidate_summary'
+                                        ? 'Candidate Summary'
+                                        : app.attached_doc_type === 'formatted_resume'
+                                          ? 'Formatted Resume'
+                                          : 'Application'}
+                                    </div>
+                                    <div className="text-slate-500 truncate max-w-[180px]">
+                                      {app.attached_doc_name || app.notes || '—'}
+                                    </div>
+                                  </td>
+                                  <td className="py-3 px-3 font-mono-tabular text-slate-500">
+                                    {formatDate(app.applied_at)}
+                                  </td>
+                                  <td className="py-3 px-3">
+                                    <select
+                                      value={app.stage}
+                                      onChange={(e) => {
+                                        const next = e.target.value as ApplicationStage;
+                                        setLocalApps((prev) =>
+                                          prev.map((row) =>
+                                            row.id === app.id ? { ...row, stage: next } : row
+                                          )
+                                        );
+                                        void updateApplicationStage(app.id, next);
+                                      }}
+                                      className="px-2 py-1 text-xs border border-slate-200 rounded bg-white"
+                                    >
+                                      {APPLICATION_STAGES.map((st) => (
+                                        <option key={st} value={st}>
+                                          {st}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </td>
+                                  <td className="py-3 px-3 text-right">
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleExpandInterviews(app.id)}
+                                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 rounded hover:bg-blue-100 whitespace-nowrap"
+                                      >
+                                        <Calendar className="w-3 h-3" />
+                                        {isExpanded ? 'Hide' : 'Interviews'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          await deleteApplicationRecord(ownerId, app.id);
+                                          setLocalApps((prev) =>
+                                            prev.filter((row) => row.id !== app.id)
+                                          );
+                                        }}
+                                        aria-label="Delete application"
+                                        className="p-1 text-slate-400 hover:text-red-600"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                                {isExpanded && (
+                                  <tr className="bg-slate-50/80">
+                                    <td colSpan={5} className="p-4 space-y-3">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="text-xs font-semibold text-slate-900">
+                                          Interviews (`interviews` via `application_id`)
+                                        </span>
+                                      </div>
+
+                                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                                        <input
+                                          type="datetime-local"
+                                          value={newIntScheduledAt}
+                                          onChange={(e) => setNewIntScheduledAt(e.target.value)}
+                                          className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono-tabular"
+                                        />
+                                        <select
+                                          value={newIntFormat}
+                                          onChange={(e) =>
+                                            setNewIntFormat(e.target.value as InterviewFormat)
+                                          }
+                                          className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                                        >
+                                          {INTERVIEW_FORMATS.map((fmt) => (
+                                            <option key={fmt} value={fmt}>
+                                              {fmt}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        <input
+                                          type="text"
+                                          placeholder="Interviewer names..."
+                                          value={newIntInterviewers}
+                                          onChange={(e) =>
+                                            setNewIntInterviewers(e.target.value)
+                                          }
+                                          className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                                        />
+                                        <button
+                                          type="button"
+                                          disabled={savingInterview}
+                                          onClick={() => void handleAddInterview(app.id)}
+                                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md disabled:opacity-50 whitespace-nowrap"
+                                        >
+                                          <Plus className="w-3 h-3" />
+                                          Schedule Interview
+                                        </button>
+                                      </div>
+
+                                      {loadingInterviewsId === app.id ? (
+                                        <div className="text-xs text-slate-500">
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin inline mr-1" />
+                                          Loading interviews...
+                                        </div>
+                                      ) : appInterviews.length === 0 ? (
+                                        <p className="text-xs text-slate-500">
+                                          No interviews scheduled for this application yet.
+                                        </p>
+                                      ) : (
+                                        <div className="space-y-1.5">
+                                          {appInterviews.map((intRow) => (
+                                            <div
+                                              key={intRow.id}
+                                              className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-slate-200 rounded-md text-xs"
+                                            >
+                                              <div>
+                                                <span className="font-mono-tabular font-semibold text-slate-900">
+                                                  {intRow.scheduled_at.replace('T', ' ')}
+                                                </span>{' '}
+                                                ·{' '}
+                                                <span className="font-medium text-blue-700">
+                                                  {intRow.format}
+                                                </span>{' '}
+                                                ·{' '}
+                                                <span className="text-slate-600">
+                                                  {intRow.interviewer_names || 'Hiring Team'}
+                                                </span>
+                                              </div>
+                                              <div className="flex items-center gap-2">
+                                                <span className="text-slate-500">
+                                                  {intRow.outcome}
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    void handleDeleteInterview(app.id, intRow.id)
+                                                  }
+                                                  className="p-1 text-slate-400 hover:text-red-600"
+                                                >
+                                                  <Trash2 className="w-3 h-3" />
+                                                </button>
+                                              </div>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </td>
+                                  </tr>
+                                )}
+                              </React.Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 5: LABELED ATTACHMENTS & GENERATED DOCUMENTS */}
           {activeTab === 'documents' && (
             <div className="space-y-5">
               {!candidate ? (
                 <div className="p-6 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
-                  Save this candidate first, then you can upload labeled attachments (Original CV, ID, Passport, Formatted CV, Candidate Summary) and generate documents.
+                  Save this candidate first, then you can upload labeled attachments (Original CV,
+                  ID, Passport, Formatted CV, Candidate Summary) and generate documents.
                 </div>
               ) : (
                 <>
-                  {/* Labeled Qualification Attachments Manager */}
                   <div className="border border-slate-200 rounded-xl p-4 bg-white space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
@@ -1292,7 +2664,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                           Candidate Attachments
                         </h4>
                         <p className="text-xs text-slate-500">
-                          Upload and label files ("Original CV", "ID", "Passport", "Formatted CV", "Candidate Summary") to fulfill qualification checklist items.
+                          Upload and label files (&quot;Original CV&quot;, &quot;ID&quot;,
+                          &quot;Passport&quot;, &quot;Formatted CV&quot;, &quot;Candidate
+                          Summary&quot;) to fulfill qualification checklist items.
                         </p>
                       </div>
                     </div>
@@ -1305,7 +2679,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       onChange={(e) => {
                         const file = e.target.files?.[0];
                         if (file) {
-                          handleUploadLabeledAttachment(selectedAttachmentLabel, file);
+                          void handleUploadLabeledAttachment(selectedAttachmentLabel, file);
                         }
                         e.target.value = '';
                       }}
@@ -1316,7 +2690,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                         aria-label="Attachment label"
                         value={selectedAttachmentLabel}
                         onChange={(e) =>
-                          setSelectedAttachmentLabel(e.target.value as CandidateAttachmentLabel)
+                          setSelectedAttachmentLabel(
+                            e.target.value as CandidateAttachmentLabel
+                          )
                         }
                         className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-lg"
                       >
@@ -1337,7 +2713,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                         ) : (
                           <Upload className="w-3.5 h-3.5" />
                         )}
-                        Upload "{selectedAttachmentLabel}" File
+                        Upload &quot;{selectedAttachmentLabel}&quot; File
                       </button>
                       <span className="text-[11px] text-slate-500 ml-auto">
                         PDF, DOCX, TXT, or Image (max 12 MB)
@@ -1346,7 +2722,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
                     {(form.attachments || []).length === 0 ? (
                       <p className="text-xs text-slate-500 py-2">
-                        No attachments uploaded yet. Upload Original CV and ID/Passport, then generate Formatted Resume &amp; Candidate Summary below or in Document Studio.
+                        No attachments uploaded yet. Upload Original CV and ID/Passport, then
+                        generate Formatted Resume &amp; Candidate Summary below or in Document
+                        Studio.
                       </p>
                     ) : (
                       <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
@@ -1360,7 +2738,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                                 <span className="font-semibold text-blue-700 whitespace-nowrap">
                                   {att.label}
                                 </span>
-                                <span className="text-slate-300" aria-hidden="true">·</span>
+                                <span className="text-slate-300" aria-hidden="true">
+                                  ·
+                                </span>
                                 <span className="font-medium text-slate-900 truncate max-w-[260px]">
                                   {att.fileName}
                                 </span>
@@ -1375,17 +2755,19 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                                 <button
                                   type="button"
                                   disabled={downloadingAttachmentId === att.id}
-                                  onClick={() => handleDownloadAttachment(att)}
+                                  onClick={() => void handleDownloadAttachment(att)}
                                   className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap"
                                 >
                                   <Download className="w-3 h-3" />
-                                  {downloadingAttachmentId === att.id ? 'Loading...' : 'Download'}
+                                  {downloadingAttachmentId === att.id
+                                    ? 'Loading...'
+                                    : 'Download'}
                                 </button>
                               )}
                               <button
                                 type="button"
                                 disabled={uploadingAttachment}
-                                onClick={() => handleDeleteAttachment(att)}
+                                onClick={() => void handleDeleteAttachment(att)}
                                 aria-label={`Delete attachment ${att.fileName}`}
                                 className="p-1.5 text-slate-400 hover:text-red-600"
                               >
@@ -1399,7 +2781,10 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                   </div>
 
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Generate Formatted Resume and Candidate Summary documents directly from the database record or in Document Studio. Live Jobs attach the <strong>Formatted Resume</strong>; Leads attach the anonymized <strong>Candidate Summary</strong>.
+                    Generate Formatted Resume and Candidate Summary documents directly from the
+                    database record or in Document Studio. Live Jobs attach the{' '}
+                    <strong>Formatted Resume</strong>; Leads attach the anonymized{' '}
+                    <strong>Candidate Summary</strong>.
                   </p>
 
                   {(
@@ -1408,14 +2793,15 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                         slot: 'formatted_resume' as CandidateDocumentSlot,
                         title: '1. Formatted Resume (PDF)',
                         subtitle: 'Attached automatically when submitting to Live Jobs',
-                        docRef: form.formattedResumeDoc,
+                        docRef: form.formatted_resume_doc || EMPTY_DOC_REF,
                         inputRef: resumeFileRef,
                       },
                       {
                         slot: 'candidate_summary' as CandidateDocumentSlot,
                         title: '2. Candidate Summary (PDF)',
-                        subtitle: 'Discreet anonymized sales summary attached when submitting to Leads',
-                        docRef: form.candidateSummaryDoc,
+                        subtitle:
+                          'Discreet anonymized sales summary attached when submitting to Leads',
+                        docRef: form.candidate_summary_doc || EMPTY_DOC_REF,
                         inputRef: summaryFileRef,
                       },
                     ] as const
@@ -1448,7 +2834,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                         className="hidden"
                         onChange={(e) => {
                           const file = e.target.files?.[0];
-                          if (file) handleUploadPdfSlot(item.slot, file, false);
+                          if (file) void handleUploadPdfSlot(item.slot, file, false);
                           e.target.value = '';
                         }}
                       />
@@ -1468,7 +2854,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                             <button
                               type="button"
                               disabled={viewingSlot === item.slot}
-                              onClick={() => handleViewOrDownloadPdf(item.slot, item.docRef)}
+                              onClick={() => void handleViewOrDownloadPdf(item.slot, item.docRef)}
                               className="px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap"
                             >
                               {viewingSlot === item.slot ? 'Downloading...' : 'Download PDF'}
@@ -1482,7 +2868,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDeletePdfSlot(item.slot)}
+                              onClick={() => void handleDeletePdfSlot(item.slot)}
                               aria-label={`Delete ${item.title}`}
                               className="p-1.5 text-slate-400 hover:text-red-600"
                             >
@@ -1508,7 +2894,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                           <button
                             type="button"
                             disabled={uploadingSlot === item.slot}
-                            onClick={() => handleUploadPdfSlot(item.slot, null, true)}
+                            onClick={() => void handleUploadPdfSlot(item.slot, null, true)}
                             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-700 bg-blue-50 rounded-lg hover:bg-blue-100 whitespace-nowrap"
                           >
                             <Sparkles className="w-3.5 h-3.5" />
@@ -1523,66 +2909,101 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             </div>
           )}
 
-          {/* TAB 4: CANDIDATE SUBMISSION HISTORY */}
-          {activeTab === 'submissions' && (
+          {/* TAB 6: NOTES (notes table) */}
+          {activeTab === 'notes' && (
             <div className="space-y-4">
-              {candidateSubmissions.length === 0 ? (
-                <div className="p-8 text-center border border-slate-200 rounded-xl bg-slate-50/50">
-                  <p className="text-sm font-medium text-slate-900">No submissions recorded yet</p>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Open a Job Requisition to match and submit {candidate?.fullName || 'this candidate'} to a Live Job or Lead.
-                  </p>
+              {!candidate ? (
+                <div className="p-6 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
+                  Save this candidate first to attach relational notes.
                 </div>
               ) : (
-                <div className="border border-slate-200 rounded-xl overflow-hidden">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
-                        <th className="py-2.5 px-3">Job & Client</th>
-                        <th className="py-2.5 px-3">Type & Attached Doc</th>
-                        <th className="py-2.5 px-3">Submitted</th>
-                        <th className="py-2.5 px-3">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-xs">
-                      {candidateSubmissions.map((sub) => (
-                        <tr key={sub.id} className="hover:bg-slate-50/70">
-                          <td className="py-3 px-3">
-                            <div className="font-semibold text-slate-900">{sub.jobTitle}</div>
-                            <div className="text-slate-500">{sub.clientName}</div>
-                          </td>
-                          <td className="py-3 px-3">
-                            <div className="font-medium text-slate-800">{sub.jobType}</div>
-                            <div className="text-slate-500 truncate max-w-[190px]">
-                              {sub.attachedDocType === 'candidate_summary'
-                                ? 'Candidate Summary'
-                                : 'Formatted Resume'}
-                              {sub.attachedDocName ? ` · ${sub.attachedDocName}` : ''}
+                <>
+                  <div className="p-4 border border-slate-200 rounded-xl bg-slate-50/70 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-800">
+                        Add Note (`notes` via `candidate_id`)
+                      </span>
+                      <select
+                        value={noteType}
+                        onChange={(e) => setNoteType(e.target.value)}
+                        className="px-2.5 py-1 text-xs bg-white border border-slate-200 rounded-md"
+                      >
+                        <option value="Screening Call">Screening Call</option>
+                        <option value="Technical Feedback">Technical Feedback</option>
+                        <option value="Compensation Check">Compensation Check</option>
+                        <option value="General">General</option>
+                      </select>
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={noteContent}
+                      onChange={(e) => setNoteContent(e.target.value)}
+                      placeholder="Screening notes, visa status, interview feedback..."
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                    />
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={savingNote || !noteContent.trim()}
+                        onClick={() => void handleAddNote()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        {savingNote ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Plus className="w-3.5 h-3.5" />
+                        )}
+                        Save Note
+                      </button>
+                    </div>
+                  </div>
+
+                  {noteRows.length === 0 ? (
+                    <div className="p-8 text-center border border-slate-200 rounded-xl bg-white">
+                      <StickyNote className="w-6 h-6 text-slate-300 mx-auto mb-2" />
+                      <p className="text-xs text-slate-500">
+                        No notes linked to this candidate yet.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {noteRows.map((n) => (
+                        <div
+                          key={n.id}
+                          className="p-3.5 border border-slate-200 rounded-xl bg-white space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold text-slate-900">
+                                {n.note_type || 'General'}
+                              </span>
+                              <span className="text-slate-400">·</span>
+                              <span className="text-slate-500">
+                                {n.created_by || n.owner_name || 'Recruiter'}
+                              </span>
                             </div>
-                          </td>
-                          <td className="py-3 px-3 font-mono-tabular text-slate-500">
-                            {formatDate(sub.submittedAt)}
-                          </td>
-                          <td className="py-3 px-3">
-                            <select
-                              value={sub.status}
-                              onChange={(e) =>
-                                updateSubmissionStatus(sub.id, e.target.value as SubmissionStatus)
-                              }
-                              className="px-2 py-1 text-xs border border-slate-200 rounded bg-white"
-                            >
-                              {SUBMISSION_STATUSES.map((st) => (
-                                <option key={st} value={st}>
-                                  {st}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                        </tr>
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono-tabular text-[11px] text-slate-400">
+                                {formatDate(n.created_at)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteNote(n.id)}
+                                aria-label="Delete note"
+                                className="p-1 text-slate-400 hover:text-red-600 rounded"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          <p className="text-xs text-slate-700 whitespace-pre-wrap leading-relaxed">
+                            {n.content}
+                          </p>
+                        </div>
                       ))}
-                    </tbody>
-                  </table>
-                </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -1596,7 +3017,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
               <button
                 type="button"
                 disabled={saving}
-                onClick={handleDelete}
+                onClick={() => void handleDelete()}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" />

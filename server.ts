@@ -360,14 +360,155 @@ function saveCandidateAttachmentFile(params: {
   return meta;
 }
 
+function splitFullName(fullName: string): { first_name: string; last_name: string } {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { first_name: '', last_name: '' };
+  if (parts.length === 1) return { first_name: parts[0].slice(0, 120), last_name: '' };
+  return {
+    first_name: parts.slice(0, -1).join(' ').slice(0, 120),
+    last_name: parts[parts.length - 1].slice(0, 120),
+  };
+}
+
+function normalizeCandidateStageForServer(raw: string): string {
+  const s = (raw || '').trim();
+  if (s === 'Screening') return 'Screened';
+  if (s === 'Interviewing') return 'Interview';
+  const valid = ['Sourced', 'Screened', 'Submitted', 'Interview', 'Offer', 'Placed', 'Rejected', 'Archived'];
+  return valid.includes(s) ? s : 'Sourced';
+}
+
+function splitWorkPeriod(period: string): { start_date: string; end_date: string; is_current: boolean } {
+  const raw = (period || '').trim();
+  if (!raw) return { start_date: '', end_date: '', is_current: false };
+  const parts = raw.split(/\s*(?:–|—|-|to)\s*/i).map((p) => p.trim()).filter(Boolean);
+  const start_date = (parts[0] || '').slice(0, 60);
+  const endRaw = (parts[1] || '').slice(0, 60);
+  const is_current = /present|current|now|date/i.test(endRaw);
+  return {
+    start_date,
+    end_date: is_current ? '' : endRaw,
+    is_current,
+  };
+}
+
+function toDocCandidateInput(rawInput: unknown): DocCandidateInput | null {
+  if (!rawInput || typeof rawInput !== 'object') return null;
+  const raw = rawInput as Record<string, unknown>;
+
+  const first = clampString(raw.first_name, 120);
+  const last = clampString(raw.last_name, 120);
+  const fullName =
+    clampString(raw.fullName ?? raw.full_name, 160) ||
+    [first, last].filter(Boolean).join(' ').trim();
+  if (!fullName) return null;
+
+  const rawExp = Array.isArray(raw.workHistory)
+    ? raw.workHistory
+    : Array.isArray(raw.experience)
+      ? raw.experience
+      : [];
+
+  const workHistory = rawExp.map((entry: unknown) => {
+    const obj = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+    const startDate = clampString(obj.start_date, 60);
+    const endDate = clampString(obj.end_date, 60);
+    const derivedPeriod =
+      clampString(obj.period, 80) ||
+      (startDate
+        ? `${startDate} – ${obj.is_current ? 'Present' : endDate || 'Present'}`
+        : endDate);
+    return {
+      company: clampString(obj.company, 200) || 'Company',
+      role: clampString(obj.role ?? obj.job_title, 200) || 'Role',
+      period: derivedPeriod,
+      industry: clampString(obj.industry, 140),
+      highlights: clampString(obj.highlights ?? obj.summary, 6000),
+      anonymizedSummary: clampString(obj.anonymizedSummary ?? obj.anonymized_summary, 6000),
+    };
+  });
+
+  const rawEdu = Array.isArray(raw.education) ? raw.education : [];
+  const education = rawEdu.map((entry: unknown) => {
+    const obj = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+    const degreeBase = clampString(obj.degree, 200);
+    const major = clampString(obj.major, 200);
+    const fullDegree = major && !degreeBase.toLowerCase().includes(major.toLowerCase())
+      ? `${degreeBase}${degreeBase ? ' · ' : ''}${major}`
+      : degreeBase;
+    const startDate = clampString(obj.start_date, 60);
+    const endDate = clampString(obj.end_date, 60);
+    const year =
+      clampString(obj.year, 60) ||
+      [startDate, obj.currently_pursuing ? 'Present' : endDate].filter(Boolean).join(' – ');
+    return {
+      institution: clampString(obj.institution, 240),
+      degree: fullDegree || 'Qualification',
+      year,
+    };
+  });
+
+  const skillsRaw = raw.skills ?? raw.skill_set;
+  const skills = Array.isArray(skillsRaw)
+    ? skillsRaw.map((s) => clampString(s, 160)).filter(Boolean)
+    : [];
+
+  const certsRaw = raw.certifications;
+  const certifications = Array.isArray(certsRaw)
+    ? certsRaw.map((s) => clampString(s, 160)).filter(Boolean)
+    : [];
+
+  const langsRaw = raw.languages;
+  const languages = Array.isArray(langsRaw)
+    ? langsRaw.map((s) => clampString(s, 80)).filter(Boolean)
+    : [];
+
+  const currentSalaryVal = Number(raw.currentSalary ?? raw.current_salary ?? 0) || 0;
+  const expectedSalaryVal = Number(raw.expected_salary ?? 0) || 0;
+  const desiredComp =
+    clampString(raw.desiredCompensation, 120) ||
+    (expectedSalaryVal > 0 ? `R ${expectedSalaryVal.toLocaleString('en-ZA')}` : '');
+
+  return {
+    candidateNumber: clampString(raw.candidateNumber ?? raw.legacy_code, 80),
+    fullName,
+    currentTitle: clampString(raw.currentTitle ?? raw.current_job_title, 160),
+    email: clampString(raw.email, 180),
+    whatsappPhone: clampString(raw.whatsappPhone ?? raw.mobile, 45),
+    secondPhone: clampString(raw.secondPhone ?? raw.phone, 45),
+    linkedinUrl: clampString(raw.linkedinUrl ?? raw.linkedin_url, 500),
+    githubUrl: clampString(raw.githubUrl, 500),
+    portfolioUrl: clampString(raw.portfolioUrl ?? raw.sharepoint_url, 500),
+    suburb: clampString(raw.suburb ?? raw.street, 240),
+    city: clampString(raw.city, 120),
+    state: clampString(raw.state ?? raw.state_province, 120),
+    location: clampString(raw.location ?? raw.current_location, 240),
+    citizenship: clampString(raw.citizenship, 120),
+    passportNumber: clampString(raw.passportNumber ?? raw.passport_number, 80),
+    idNumber: clampString(raw.idNumber ?? raw.id_number, 80),
+    dateOfBirth: clampString(raw.dateOfBirth ?? raw.date_of_birth, 40),
+    noticePeriod: clampString(raw.noticePeriod ?? raw.notice_period, 80),
+    currentSalary: currentSalaryVal,
+    salaryFrequency: clampString(raw.salaryFrequency ?? raw.salary_frequency, 40),
+    desiredCompensation: desiredComp,
+    yearsExperience: Number(raw.yearsExperience ?? raw.experience_years ?? 0) || 0,
+    summary: clampString(raw.summary ?? raw.candidate_summary, 6000),
+    speculativePitch: clampString(raw.speculativePitch ?? raw.speculative_pitch, 4000),
+    skills,
+    workHistory,
+    education,
+    certifications,
+    languages,
+    recruiterNotes: clampString(raw.recruiterNotes, 4000),
+  };
+}
+
 async function commitCandidateToFirestore(params: {
   idToken: string;
   ownerId: string;
   candidate: ParsedCandidatePayload;
   sourceFileName: string;
   stage: string;
-  assignedJobId: string;
-  assignedClientName: string;
   recruiterNotes: string;
   uploadedFile?: {
     originalname: string;
@@ -400,62 +541,218 @@ async function commitCandidateToFirestore(params: {
     attachments.push(savedAtt);
   }
 
+  const { first_name, last_name } = splitFullName(params.candidate.fullName);
+  const normalizedStage = normalizeCandidateStageForServer(params.stage);
+  const latestWork = params.candidate.workHistory[0];
+  const highestEdu = params.candidate.education[0];
+  const cleanFreq =
+    params.candidate.salaryFrequency === 'Per Month' ||
+    params.candidate.salaryFrequency === 'Per Hour' ||
+    params.candidate.salaryFrequency === 'Per Annum'
+      ? params.candidate.salaryFrequency
+      : '';
+
   const candidateDocData: Record<string, unknown> = {
     ownerId: params.ownerId,
-    candidateNumber: params.candidate.candidateNumber,
-    fullName: params.candidate.fullName,
-    currentTitle: params.candidate.currentTitle,
-    email: params.candidate.email,
-    whatsappPhone: params.candidate.whatsappPhone,
-    secondPhone: params.candidate.secondPhone,
-    linkedinUrl: params.candidate.linkedinUrl,
-    githubUrl: params.candidate.githubUrl,
-    portfolioUrl: params.candidate.portfolioUrl,
-    suburb: params.candidate.suburb,
-    city: params.candidate.city,
-    state: params.candidate.state,
-    location: params.candidate.location,
-    citizenship: params.candidate.citizenship,
-    passportNumber: params.candidate.passportNumber,
-    idNumber: params.candidate.idNumber,
-    dateOfBirth: params.candidate.dateOfBirth,
-    noticePeriod: params.candidate.noticePeriod,
-    currentSalary: params.candidate.currentSalary,
-    salaryFrequency: params.candidate.salaryFrequency,
-    desiredCompensation: params.candidate.desiredCompensation,
-    yearsExperience: params.candidate.yearsExperience,
-    summary: params.candidate.summary,
-    speculativePitch: params.candidate.speculativePitch,
-    skills: params.candidate.skills,
-    workHistory: params.candidate.workHistory,
-    education: params.candidate.education,
-    certifications: params.candidate.certifications,
-    languages: params.candidate.languages,
-    sourceFileName: clampString(params.sourceFileName, 200),
-    stage: params.stage,
-    assignedJobId: clampString(params.assignedJobId, 128),
-    assignedClientName: clampString(params.assignedClientName, 120),
-    recruiterNotes: clampString(params.recruiterNotes, 4000),
-    formattedResumeDoc: emptyDocRef,
-    candidateSummaryDoc: emptyDocRef,
-    candidateType: 'Unqualified',
-    cvParsed: true,
-    formattedResumeGenerated: false,
-    candidateSummaryGenerated: false,
+    legacy_code: clampString(params.candidate.candidateNumber, 80) || generateCandidateNumber(),
+    first_name,
+    last_name,
+    full_name: clampString(params.candidate.fullName, 160) || 'Unnamed Candidate',
+    email: clampString(params.candidate.email, 180),
+    secondary_email: '',
+    phone: clampString(params.candidate.secondPhone, 45),
+    mobile: clampString(params.candidate.whatsappPhone, 45),
+    id_number: clampString(params.candidate.idNumber, 80),
+    passport_number: clampString(params.candidate.passportNumber, 80),
+    date_of_birth: clampString(params.candidate.dateOfBirth, 40),
+    citizenship: clampString(params.candidate.citizenship, 120),
+    street: clampString(params.candidate.suburb, 240),
+    city: clampString(params.candidate.city, 120),
+    state_province: clampString(params.candidate.state, 120),
+    zip_code: '',
+    country: clampString(params.candidate.citizenship, 120).toLowerCase().includes('south africa')
+      ? 'South Africa'
+      : '',
+    region: '',
+    municipality: '',
+    current_location: clampString(params.candidate.location, 240),
+    open_to_relocation: false,
+    current_employer: clampString(latestWork?.company, 160),
+    current_job_title: clampString(params.candidate.currentTitle, 160),
+    experience_years: Math.max(0, Math.min(80, Number(params.candidate.yearsExperience) || 0)),
+    highest_qualification: clampString(highestEdu?.degree, 240),
+    notice_period: clampString(params.candidate.noticePeriod, 80),
+    skill_set: params.candidate.skills.slice(0, 50),
+    top_technical_skills: clampString(params.candidate.skills.slice(0, 8).join(', '), 1000),
+    technologies_tools: clampString(params.candidate.skills.join(', '), 2000),
+    certifications: params.candidate.certifications.slice(0, 25),
+    candidate_summary: clampString(params.candidate.summary, 6000),
+    linkedin_url: clampString(params.candidate.linkedinUrl, 500),
+    sharepoint_url: clampString(params.candidate.portfolioUrl || params.candidate.githubUrl, 500),
+    currency: 'ZAR',
+    current_salary: Math.max(0, Number(params.candidate.currentSalary) || 0),
+    expected_salary: Number(String(params.candidate.desiredCompensation || '').replace(/[^0-9.]/g, '')) || 0,
+    current_rate: 0,
+    expected_rate: 0,
+    rate_to_client: 0,
+    current_annual_package: 0,
+    current_benefits: '',
+    annual_leave_days: 0,
+    open_to_contract: false,
+    open_to_permanent: true,
+    candidate_status: normalizedStage,
+    candidate_stage: normalizedStage,
+    source: 'CV Upload',
+    origin: 'AI Parser',
+    is_active: normalizedStage !== 'Archived',
+    is_hot: false,
+    is_fresh: true,
+    is_unqualified: false,
+    reason_for_rejection: '',
+    rating: 0,
+    qualified: false,
+    technical_recruiter: '',
+    sent_to_recruitment_lead: false,
+    sent_to_technical_lead: false,
+    tl_approved: false,
+    rl_approved: false,
+    assignment_completed: false,
+    assignment_location: '',
+    tech_assignment: '',
+    ikm_tested: false,
+    ikm_1_subject: '',
+    ikm_1_score: '',
+    ikm_1_percentile: '',
+    ikm_2_subject: '',
+    ikm_2_score: '',
+    ikm_2_percentile: '',
+    speculative_pitch: clampString(params.candidate.speculativePitch, 4000),
+    salary_frequency: cleanFreq,
+    languages: params.candidate.languages.slice(0, 15),
+    source_file_name: clampString(params.sourceFileName, 200),
+    cv_parsed: true,
+    formatted_resume_generated: false,
+    candidate_summary_generated: false,
+    formatted_resume_doc: emptyDocRef,
+    candidate_summary_doc: emptyDocRef,
     attachments,
+    candidate_type: 'Unqualified',
   };
 
-  const activityDocData: Record<string, unknown> = {
-    ownerId: params.ownerId,
-    entityType: 'Candidate',
-    entityId: candidateId,
-    entityName: clampString(params.candidate.fullName, 140),
-    actionType: 'CV Parsed',
-    summary: clampString(
-      `Parsed CV "${params.sourceFileName}" as ${params.candidate.candidateNumber} with anonymized employer summaries`,
-      500
-    ),
-  };
+  const writes: Array<Record<string, unknown>> = [
+    {
+      update: {
+        name: `${docBase}/candidates/${candidateId}`,
+        fields: toFirestoreFields(candidateDocData),
+      },
+      currentDocument: { exists: false },
+      updateTransforms: [
+        { fieldPath: 'created_at', setToServerValue: 'REQUEST_TIME' },
+        { fieldPath: 'updated_at', setToServerValue: 'REQUEST_TIME' },
+      ],
+    },
+  ];
+
+  // Normalized child records: candidate_experience
+  params.candidate.workHistory.slice(0, 20).forEach((w, idx) => {
+    const expId = `exp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+    const periodInfo = splitWorkPeriod(w.period);
+    writes.push({
+      update: {
+        name: `${docBase}/candidate_experience/${expId}`,
+        fields: toFirestoreFields({
+          ownerId: params.ownerId,
+          candidate_id: candidateId,
+          job_title: clampString(w.role, 200),
+          company: clampString(w.company, 200),
+          start_date: periodInfo.start_date,
+          end_date: periodInfo.end_date,
+          is_current: periodInfo.is_current,
+          summary: clampString(w.highlights, 6000),
+          industry: clampString(w.industry, 140),
+          anonymized_summary: clampString(w.anonymizedSummary || w.highlights, 6000),
+        }),
+      },
+      currentDocument: { exists: false },
+      updateTransforms: [
+        { fieldPath: 'created_at', setToServerValue: 'REQUEST_TIME' },
+        { fieldPath: 'updated_at', setToServerValue: 'REQUEST_TIME' },
+      ],
+    });
+  });
+
+  // Normalized child records: candidate_education
+  params.candidate.education.slice(0, 15).forEach((e, idx) => {
+    const eduId = `edu_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+    writes.push({
+      update: {
+        name: `${docBase}/candidate_education/${eduId}`,
+        fields: toFirestoreFields({
+          ownerId: params.ownerId,
+          candidate_id: candidateId,
+          degree: clampString(e.degree, 200),
+          major: '',
+          start_date: '',
+          end_date: clampString(e.year, 60),
+          institution: clampString(e.institution, 240),
+          currently_pursuing: /present|current/i.test(e.year || ''),
+        }),
+      },
+      currentDocument: { exists: false },
+      updateTransforms: [
+        { fieldPath: 'created_at', setToServerValue: 'REQUEST_TIME' },
+        { fieldPath: 'updated_at', setToServerValue: 'REQUEST_TIME' },
+      ],
+    });
+  });
+
+  const cleanRecruiterNote = clampString(params.recruiterNotes, 8000);
+  if (cleanRecruiterNote) {
+    const noteId = `note_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    writes.push({
+      update: {
+        name: `${docBase}/notes/${noteId}`,
+        fields: toFirestoreFields({
+          ownerId: params.ownerId,
+          owner_name: 'Expertism Recruiter',
+          note_type: 'CV Screening Note',
+          content: cleanRecruiterNote,
+          module: 'Candidates',
+          parent_id: candidateId,
+          candidate_id: candidateId,
+          client_id: null,
+          contact_id: null,
+          job_id: null,
+          interview_id: null,
+          created_by: 'Expertism Recruiter',
+        }),
+      },
+      currentDocument: { exists: false },
+      updateTransforms: [
+        { fieldPath: 'created_at', setToServerValue: 'REQUEST_TIME' },
+        { fieldPath: 'updated_at', setToServerValue: 'REQUEST_TIME' },
+      ],
+    });
+  }
+
+  writes.push({
+    update: {
+      name: `${docBase}/activities/${activityId}`,
+      fields: toFirestoreFields({
+        ownerId: params.ownerId,
+        entityType: 'Candidate',
+        entityId: candidateId,
+        entityName: clampString(params.candidate.fullName, 140),
+        actionType: 'CV Parsed',
+        summary: clampString(
+          `Parsed CV "${params.sourceFileName}" as ${candidateDocData.legacy_code} with normalized experience & education`,
+          500
+        ),
+      }),
+    },
+    currentDocument: { exists: false },
+    updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
+  });
 
   const commitRes = await fetch(`https://firestore.googleapis.com/v1/${docBase}:commit`, {
     method: 'POST',
@@ -463,31 +760,7 @@ async function commitCandidateToFirestore(params: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${params.idToken}`,
     },
-    body: JSON.stringify({
-      writes: [
-        {
-          update: {
-            name: `${docBase}/candidates/${candidateId}`,
-            fields: toFirestoreFields(candidateDocData),
-          },
-          currentDocument: { exists: false },
-          updateTransforms: [
-            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
-            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-          ],
-        },
-        {
-          update: {
-            name: `${docBase}/activities/${activityId}`,
-            fields: toFirestoreFields(activityDocData),
-          },
-          currentDocument: { exists: false },
-          updateTransforms: [
-            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
-          ],
-        },
-      ],
-    }),
+    body: JSON.stringify({ writes }),
   });
 
   if (!commitRes.ok) {
@@ -983,11 +1256,8 @@ async function startServer() {
       let saveError: string | undefined;
 
       if (autoSave && idToken && ownerId) {
-        const validStages = ['Sourced', 'Screening', 'Submitted', 'Interviewing', 'Offer', 'Placed', 'Archived'];
         const requestedStage = clampString(body.stage, 40);
-        const stage = validStages.includes(requestedStage) ? requestedStage : 'Sourced';
-        const assignedJobId = clampString(body.assignedJobId, 128);
-        const assignedClientName = clampString(body.assignedClientName, 120);
+        const stage = normalizeCandidateStageForServer(requestedStage);
         const recruiterNotes = clampString(body.recruiterNotes, 4000);
 
         try {
@@ -997,8 +1267,6 @@ async function startServer() {
             candidate,
             sourceFileName: fileName,
             stage,
-            assignedJobId,
-            assignedClientName,
             recruiterNotes,
             uploadedFile: file
               ? {
@@ -1084,13 +1352,14 @@ async function startServer() {
         return;
       }
 
-      const { candidate, targetRole, targetCompany, mode = 'formal' } = (req.body || {}) as {
-        candidate?: DocCandidateInput;
+      const { candidate: rawCandidate, targetRole, targetCompany, mode = 'formal' } = (req.body || {}) as {
+        candidate?: unknown;
         targetRole?: string;
         targetCompany?: string;
         mode?: 'formal' | 'speculative';
       };
 
+      const candidate = toDocCandidateInput(rawCandidate);
       if (!candidate || !candidate.fullName) {
         res.status(400).json({ error: 'Candidate payload is required.' });
         return;
@@ -1170,12 +1439,13 @@ async function startServer() {
   // Generate downloadable Word (.docx) file for Formatted Resume or Candidate Summary
   app.post('/api/documents/generate-docx', async (req, res) => {
     try {
-      const { documentType, candidate, customization } = (req.body || {}) as {
+      const { documentType, candidate: rawCandidate, customization } = (req.body || {}) as {
         documentType?: DocumentKind;
-        candidate?: DocCandidateInput;
+        candidate?: unknown;
         customization?: DocumentCustomization;
       };
 
+      const candidate = toDocCandidateInput(rawCandidate);
       if (!candidate || !candidate.fullName) {
         res.status(400).json({ error: 'Candidate profile is required to generate Word document.' });
         return;
@@ -1235,9 +1505,11 @@ async function startServer() {
 
         const body = (req.body || {}) as {
           autoGenerate?: boolean | string;
-          candidate?: DocCandidateInput;
+          candidate?: unknown;
           customization?: DocumentCustomization;
         };
+
+        const autoDocCandidate = body.autoGenerate ? toDocCandidateInput(body.candidate) : null;
 
         if (req.file) {
           const isPdf =
@@ -1249,16 +1521,16 @@ async function startServer() {
           }
           pdfBuffer = req.file.buffer;
           originalFileName = clampString(req.file.originalname, 200) || `${docType}.pdf`;
-        } else if (body.autoGenerate && body.candidate) {
+        } else if (body.autoGenerate && autoDocCandidate) {
           pdfBuffer = generateSimpleCandidatePdfBuffer({
             documentType: docType,
-            candidate: body.candidate,
+            candidate: autoDocCandidate,
             customization: body.customization,
           });
           const label =
             docType === 'candidate_summary'
-              ? `${body.candidate.candidateNumber || 'EXP'}_Candidate_Summary.pdf`
-              : `${(body.candidate.fullName || 'Candidate').replace(/[^a-zA-Z0-9_-]+/g, '_')}_Formatted_Resume.pdf`;
+              ? `${autoDocCandidate.candidateNumber || 'EXP'}_Candidate_Summary.pdf`
+              : `${(autoDocCandidate.fullName || 'Candidate').replace(/[^a-zA-Z0-9_-]+/g, '_')}_Formatted_Resume.pdf`;
           originalFileName = label.slice(0, 200);
         } else {
           res.status(400).json({ error: 'Please provide a PDF file or autoGenerate candidate payload.' });

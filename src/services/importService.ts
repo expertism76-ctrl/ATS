@@ -1,33 +1,28 @@
-import {
-  doc,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  writeBatch,
-} from 'firebase/firestore';
+import { doc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
+  buildSanitizedApplicationPayload,
+  buildSanitizedCandidateEducationPayload,
+  buildSanitizedCandidateExperiencePayload,
   buildSanitizedCandidatePayload,
+  buildSanitizedClientContactPayload,
   buildSanitizedClientPayload,
-  buildSanitizedContactPayload,
   buildSanitizedJobPayload,
+  buildSanitizedNotePayload,
   generateCandidateNumber,
   generateRecordId,
   logActivity,
 } from './firestoreService';
 import {
   FIELD_LIMITS,
+  type Application,
   type Candidate,
   type CandidateAttachment,
   type Client,
-  type ClientPipelineStage,
-  type ClientRelationshipType,
-  type Contact,
-  type EducationEntry,
+  type ClientContact,
+  type ClientStatus,
   type EmailTemplate,
   type Job,
-  type Submission,
-  type WorkHistoryEntry,
 } from '../types';
 import {
   normalizeCompanyNameKey,
@@ -68,6 +63,17 @@ export interface CategoryPlanBreakdown {
   toSkipDuplicate: number;
 }
 
+export interface PendingWriteOp {
+  mode: 'create' | 'update';
+  forceUpdate?: boolean;
+  collectionName: string;
+  docId: string;
+  data: Record<string, unknown>;
+  label: string;
+  category: TransferEntityCategory;
+  parentClientId?: string;
+}
+
 export interface PlannedTalentHubImport {
   strategy: ImportConflictStrategy;
   categories: CategoryPlanBreakdown[];
@@ -80,6 +86,7 @@ export interface PlannedTalentHubImport {
   contactOps: PendingWriteOp[];
   jobOps: PendingWriteOp[];
   candidateOps: PendingWriteOp[];
+  childRecordOps: PendingWriteOp[];
   resumeOps: PendingWriteOp[];
   submissionOps: PendingWriteOp[];
 }
@@ -105,18 +112,7 @@ export interface ImportProgressUpdate {
   percent: number;
 }
 
-export interface PendingWriteOp {
-  mode: 'create' | 'update';
-  forceUpdate?: boolean;
-  collectionName: string;
-  docId: string;
-  data: Record<string, unknown>;
-  label: string;
-  category: TransferEntityCategory;
-  parentClientId?: string;
-}
-
-const CHUNK_SIZE = 250;
+const CHUNK_SIZE = 200;
 const ZOHO_CHUNK_SIZE = 150;
 
 function yieldToMainThread(): Promise<void> {
@@ -131,11 +127,12 @@ function normEmail(val: string | undefined): string {
   return (val ?? '').trim().toLowerCase();
 }
 
-function pickMerged(existingVal: string, incomingVal: string): string {
-  return existingVal.trim() ? existingVal : incomingVal;
+function pickMerged(existingVal: string | undefined, incomingVal: string | undefined): string {
+  const ex = (existingVal ?? '').trim();
+  return ex ? ex : (incomingVal ?? '').trim();
 }
 
-function mergeUniqueStrings(existingList: string[], incomingList: string[], maxItems: number): string[] {
+function mergeUniqueStrings(existingList: string[] = [], incomingList: string[] = [], maxItems = 40): string[] {
   const seen = new Set(existingList.map((s) => s.trim().toLowerCase()).filter(Boolean));
   const merged = [...existingList];
   for (const raw of incomingList) {
@@ -160,6 +157,7 @@ async function commitOpsSafely(
     tracker: { completedOps: number; totalOps: number };
     onProgress?: (update: ImportProgressUpdate) => void;
     chunkSize?: number;
+    skipCountIncrement?: boolean;
   }
 ): Promise<Set<string>> {
   const succeededIds = new Set<string>();
@@ -198,27 +196,25 @@ async function commitOpsSafely(
       await batch.commit();
       for (const op of chunk) {
         succeededIds.add(`${op.collectionName}:${op.docId}`);
-        if (op.mode === 'create') {
-          countsMap[op.category].imported += 1;
-        } else {
-          countsMap[op.category].updated += 1;
+        if (!progressCtx?.skipCountIncrement) {
+          if (op.mode === 'create') countsMap[op.category].imported += 1;
+          else countsMap[op.category].updated += 1;
         }
       }
     } catch {
-      // Fallback to individual writes so one rejected record never blocks valid siblings
       for (const op of chunk) {
         try {
           const ref = doc(db, op.collectionName, op.docId);
           if (op.mode === 'create' && !op.forceUpdate) {
             await setDoc(ref, op.data);
-            countsMap[op.category].imported += 1;
+            if (!progressCtx?.skipCountIncrement) countsMap[op.category].imported += 1;
           } else {
             await updateDoc(ref, op.data);
-            countsMap[op.category].updated += 1;
+            if (!progressCtx?.skipCountIncrement) countsMap[op.category].updated += 1;
           }
           succeededIds.add(`${op.collectionName}:${op.docId}`);
         } catch (err) {
-          countsMap[op.category].skipped += 1;
+          if (!progressCtx?.skipCountIncrement) countsMap[op.category].skipped += 1;
           const msg = err instanceof Error ? err.message : 'Write rejected';
           issues.push(`${op.label}: ${msg}`);
         }
@@ -242,7 +238,6 @@ async function commitOpsSafely(
       }
     }
 
-    // Yield to browser between batches so UI stays responsive on 100+ companies and 600+ jobs
     await yieldToMainThread();
   }
 
@@ -255,15 +250,17 @@ export function planTalentHubImport(params: {
   strategy: ImportConflictStrategy;
   existing: {
     clients: Client[];
-    contacts?: Contact[];
+    contacts?: ClientContact[];
     jobs: Job[];
     candidates: Candidate[];
-    submissions: Submission[];
+    applications?: Application[];
+    submissions?: Application[];
     emailTemplates: EmailTemplate[];
   };
 }): PlannedTalentHubImport {
   const { ownerId, bundle, strategy, existing } = params;
   const existingContacts = existing.contacts ?? [];
+  const existingApps = existing.applications ?? existing.submissions ?? [];
 
   const breakdownMap: Record<TransferEntityCategory, CategoryPlanBreakdown> = {
     clients: {
@@ -276,7 +273,7 @@ export function planTalentHubImport(params: {
     },
     contacts: {
       category: 'contacts',
-      label: 'Contacts',
+      label: 'Client Contacts',
       incoming: bundle.contacts.length,
       toCreate: 0,
       toUpdate: 0,
@@ -300,7 +297,7 @@ export function planTalentHubImport(params: {
     },
     submissions: {
       category: 'submissions',
-      label: 'Submissions',
+      label: 'Applications',
       incoming: bundle.submissions.length,
       toCreate: 0,
       toUpdate: 0,
@@ -328,27 +325,27 @@ export function planTalentHubImport(params: {
   const duplicateNotices: string[] = [];
   const unlinkedNotices: string[] = [];
 
-  // Existing record indexes
   const existingClientById = new Map(existing.clients.map((c) => [c.id, c]));
   const existingClientByNormName = new Map<string, Client>();
   for (const c of existing.clients) {
-    const k = normalizeCompanyNameKey(c.companyName);
+    const k = normalizeCompanyNameKey(c.company_name);
     if (k && !existingClientByNormName.has(k)) {
       existingClientByNormName.set(k, c);
     }
   }
 
   const existingContactById = new Map(existingContacts.map((c) => [c.id, c]));
-  const existingContactByEmailKey = new Map<string, Contact>();
-  const existingContactByNameKey = new Map<string, Contact[]>();
+  const existingContactByEmailKey = new Map<string, ClientContact>();
+  const existingContactByNameKey = new Map<string, ClientContact[]>();
   for (const cnt of existingContacts) {
+    const parentKey = cnt.client_id ?? '__unassigned__';
     if (cnt.email) {
-      const ek = `${cnt.clientId}::email::${normEmail(cnt.email)}`;
+      const ek = `${parentKey}::email::${normEmail(cnt.email)}`;
       if (!existingContactByEmailKey.has(ek)) existingContactByEmailKey.set(ek, cnt);
     }
-    const normPerson = normalizePersonNameKey(cnt.fullName);
+    const normPerson = normalizePersonNameKey(cnt.full_name);
     if (normPerson && normPerson !== 'unnamed contact') {
-      const nk = `${cnt.clientId}::name::${normPerson}`;
+      const nk = `${parentKey}::name::${normPerson}`;
       const list = existingContactByNameKey.get(nk) ?? [];
       list.push(cnt);
       existingContactByNameKey.set(nk, list);
@@ -358,16 +355,14 @@ export function planTalentHubImport(params: {
   const existingJobById = new Map(existing.jobs.map((j) => [j.id, j]));
   const existingJobByTitleKey = new Map<string, Job>();
   for (const j of existing.jobs) {
-    const tk = `${j.clientId}::title::${normalizeCompanyNameKey(j.title)}`;
+    const tk = `${j.client_id}::title::${normalizeCompanyNameKey(j.title)}`;
     if (!existingJobByTitleKey.has(tk)) existingJobByTitleKey.set(tk, j);
   }
 
   const existingCandidateById = new Map(existing.candidates.map((c) => [c.id, c]));
-  const existingSubmissionById = new Map(existing.submissions.map((s) => [s.id, s]));
+  const existingSubmissionById = new Map(existingApps.map((s) => [s.id, s]));
   const existingTemplateById = new Map(existing.emailTemplates.map((t) => [t.id, t]));
 
-  // Canonical company lookup maps populated strictly parent-first:
-  // keyed by BOTH source company_id AND normalized company_name
   const resolvedClientBySourceId = new Map<string, { id: string; companyName: string }>();
   const resolvedClientByNormName = new Map<string, { id: string; companyName: string }>();
   const usedClientIds = new Set<string>(existingClientById.keys());
@@ -377,34 +372,26 @@ export function planTalentHubImport(params: {
   const contactOps: PendingWriteOp[] = [];
   const jobOps: PendingWriteOp[] = [];
   const candidateOps: PendingWriteOp[] = [];
+  const childRecordOps: PendingWriteOp[] = [];
   const resumeOps: PendingWriteOp[] = [];
   const submissionOps: PendingWriteOp[] = [];
 
-  // ==========================================================
-  // STEP 1: CLIENTS FIRST (match by ID or normalized name, merge missing fields or create)
-  // ==========================================================
+  // 1. Clients
   const batchClientBySourceId = new Map<string, { id: string; companyName: string }>();
   const batchClientByNormName = new Map<string, { id: string; companyName: string }>();
 
   for (const item of bundle.clients) {
-    const normCompany = normalizeCompanyNameKey(item.companyName);
-
-    // Intra-batch deduplication by source company_id or normalized company_name
+    const normCompany = normalizeCompanyNameKey(item.company_name);
     const dupById = item.sourceId ? batchClientBySourceId.get(item.sourceId) : undefined;
     const dupByName = normCompany ? batchClientByNormName.get(normCompany) : undefined;
     const batchDup = dupById || dupByName;
     if (batchDup) {
       breakdownMap.clients.toSkipDuplicate += 1;
       duplicateNotices.push(
-        `Duplicate client "${item.companyName}" in import file skipped; child contacts & jobs link to primary "${batchDup.companyName}".`
+        `Duplicate client "${item.company_name}" skipped; child records link to "${batchDup.companyName}".`
       );
-      if (item.sourceId) {
-        resolvedClientBySourceId.set(item.sourceId, batchDup);
-        batchClientBySourceId.set(item.sourceId, batchDup);
-      }
-      if (normCompany) {
-        resolvedClientByNormName.set(normCompany, batchDup);
-      }
+      if (item.sourceId) resolvedClientBySourceId.set(item.sourceId, batchDup);
+      if (normCompany) resolvedClientByNormName.set(normCompany, batchDup);
       continue;
     }
 
@@ -415,62 +402,37 @@ export function planTalentHubImport(params: {
         : undefined;
 
     if (matchedExisting) {
-      const canonicalName = matchedExisting.companyName || item.companyName;
-      const mergedRel: ClientRelationshipType =
-        matchedExisting.relationshipType === 'Customer' || item.relationshipType === 'Customer'
-          ? 'Customer'
-          : matchedExisting.relationshipType;
-      const mergedStage: ClientPipelineStage =
-        mergedRel === 'Customer' && matchedExisting.relationshipType === 'Lead'
-          ? 'Active Client'
-          : matchedExisting.pipelineStage;
+      const canonicalName = matchedExisting.company_name || item.company_name;
+      const mergedStatus: ClientStatus =
+        matchedExisting.status === 'Inactive'
+          ? 'Inactive'
+          : item.status === 'Active'
+            ? 'Active'
+            : matchedExisting.status;
 
       const merged = buildSanitizedClientPayload(ownerId, {
-        companyName: canonicalName,
-        relationshipType: mergedRel,
-        pipelineStage: mergedStage,
+        company_name: canonicalName,
+        company_type: pickMerged(matchedExisting.company_type, item.company_type),
+        reg_number: pickMerged(matchedExisting.reg_number, item.reg_number),
         industry: pickMerged(matchedExisting.industry, item.industry),
+        about_us: pickMerged(matchedExisting.about_us, item.about_us),
         website: pickMerged(matchedExisting.website, item.website),
+        status: mergedStatus,
         location: pickMerged(matchedExisting.location, item.location),
-        primaryContactName: pickMerged(matchedExisting.primaryContactName, item.primaryContactName),
-        primaryContactTitle: pickMerged(matchedExisting.primaryContactTitle, item.primaryContactTitle),
-        primaryContactEmail: pickMerged(matchedExisting.primaryContactEmail, item.primaryContactEmail),
-        primaryContactPhone: pickMerged(matchedExisting.primaryContactPhone, item.primaryContactPhone),
-        estimatedDealValue: matchedExisting.estimatedDealValue || item.estimatedDealValue,
-        feeTerms: pickMerged(matchedExisting.feeTerms, item.feeTerms),
-        nextFollowUp: pickMerged(matchedExisting.nextFollowUp, item.nextFollowUp),
-        notes: pickMerged(matchedExisting.notes, item.notes),
+        estimated_deal_value: matchedExisting.estimated_deal_value || item.estimated_deal_value,
+        fee_terms: pickMerged(matchedExisting.fee_terms, item.fee_terms),
+        next_follow_up: pickMerged(matchedExisting.next_follow_up, item.next_follow_up),
       });
 
-      const hasChanges =
-        merged.relationshipType !== matchedExisting.relationshipType ||
-        merged.pipelineStage !== matchedExisting.pipelineStage ||
-        merged.industry !== matchedExisting.industry ||
-        merged.website !== matchedExisting.website ||
-        merged.location !== matchedExisting.location ||
-        merged.primaryContactName !== matchedExisting.primaryContactName ||
-        merged.primaryContactTitle !== matchedExisting.primaryContactTitle ||
-        merged.primaryContactEmail !== matchedExisting.primaryContactEmail ||
-        merged.primaryContactPhone !== matchedExisting.primaryContactPhone ||
-        merged.estimatedDealValue !== matchedExisting.estimatedDealValue ||
-        merged.feeTerms !== matchedExisting.feeTerms ||
-        merged.nextFollowUp !== matchedExisting.nextFollowUp ||
-        merged.notes !== matchedExisting.notes;
-
-      if (matchedExisting.pipelineStage === 'Inactive' || !hasChanges) {
+      if (matchedExisting.status === 'Inactive') {
         breakdownMap.clients.toSkipDuplicate += 1;
-        duplicateNotices.push(
-          matchedExisting.pipelineStage === 'Inactive'
-            ? `Client "${canonicalName}" is Inactive and was kept unchanged.`
-            : `Client "${canonicalName}" matched existing record with no missing fields to merge.`
-        );
       } else {
         const { ownerId: _ignoreOwner, ...updatable } = merged;
         clientOps.push({
           mode: 'update',
           collectionName: 'clients',
           docId: matchedExisting.id,
-          data: { ...updatable, updatedAt: serverTimestamp() },
+          data: { ...updatable, updated_at: serverTimestamp() },
           label: `Client "${canonicalName}"`,
           category: 'clients',
         });
@@ -494,34 +456,18 @@ export function planTalentHubImport(params: {
           : generateRecordId('cli');
       usedClientIds.add(targetId);
 
-      const sanitized = buildSanitizedClientPayload(ownerId, {
-        companyName: item.companyName,
-        relationshipType: item.relationshipType,
-        pipelineStage: item.pipelineStage,
-        industry: item.industry,
-        website: item.website,
-        location: item.location,
-        primaryContactName: item.primaryContactName,
-        primaryContactTitle: item.primaryContactTitle,
-        primaryContactEmail: item.primaryContactEmail,
-        primaryContactPhone: item.primaryContactPhone,
-        estimatedDealValue: item.estimatedDealValue,
-        feeTerms: item.feeTerms,
-        nextFollowUp: item.nextFollowUp,
-        notes: item.notes,
-      });
-
+      const sanitized = buildSanitizedClientPayload(ownerId, item);
       clientOps.push({
         mode: 'create',
         collectionName: 'clients',
         docId: targetId,
-        data: { ...sanitized, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
-        label: `Client "${sanitized.companyName}"`,
+        data: { ...sanitized, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+        label: `Client "${sanitized.company_name}"`,
         category: 'clients',
       });
       breakdownMap.clients.toCreate += 1;
 
-      const refEntry = { id: targetId, companyName: sanitized.companyName };
+      const refEntry = { id: targetId, companyName: sanitized.company_name };
       if (item.sourceId) {
         resolvedClientBySourceId.set(item.sourceId, refEntry);
         batchClientBySourceId.set(item.sourceId, refEntry);
@@ -534,12 +480,11 @@ export function planTalentHubImport(params: {
     }
   }
 
-  // Email Templates (Phase 1 alongside clients)
+  // Email Templates
   const templateIdMap = new Map<string, string>();
   for (const tpl of bundle.emailTemplates) {
     const canMerge = strategy === 'merge_upsert' && tpl.sourceId && existingTemplateById.has(tpl.sourceId);
-    const targetId =
-      strategy === 'create_new' || !tpl.sourceId ? generateRecordId('tpl') : tpl.sourceId;
+    const targetId = strategy === 'create_new' || !tpl.sourceId ? generateRecordId('tpl') : tpl.sourceId;
 
     const baseData = {
       name: clamp(tpl.name, 120) || 'Imported Template',
@@ -564,82 +509,50 @@ export function planTalentHubImport(params: {
         mode: 'create',
         collectionName: 'emailTemplates',
         docId: targetId,
-        data: {
-          ownerId,
-          ...baseData,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
+        data: { ownerId, ...baseData, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
         label: `Template "${baseData.name}"`,
         category: 'emailTemplates',
       });
       breakdownMap.emailTemplates.toCreate += 1;
     }
-
-    if (tpl.sourceId) {
-      templateIdMap.set(tpl.sourceId, targetId);
-    }
+    if (tpl.sourceId) templateIdMap.set(tpl.sourceId, targetId);
   }
 
-  // Helper for Steps 2 & 3: resolve parent company via source company_id first,
-  // fallback to normalized company_name, and auto-create a minimal client if missing
   const resolveOrAutoCreateParentClient = (input: {
     rawClientId: string;
     rawClientName: string;
-    defaultRel: ClientRelationshipType;
+    defaultStatus: ClientStatus;
     reason: string;
     fallbackLocation?: string;
-    primaryContact?: {
-      fullName: string;
-      jobTitle: string;
-      email: string;
-      phone: string;
-    };
   }): { id: string; companyName: string } | null => {
-    // 1. Lookup via export map by source company_id
     if (input.rawClientId && resolvedClientBySourceId.has(input.rawClientId)) {
       return resolvedClientBySourceId.get(input.rawClientId)!;
     }
-
-    // 2. Lookup against existing clients in workspace by ID (if merge_upsert or fallback link)
     if (input.rawClientId && existingClientById.has(input.rawClientId)) {
       const existingCli = existingClientById.get(input.rawClientId)!;
-      const entry = { id: existingCli.id, companyName: existingCli.companyName };
+      const entry = { id: existingCli.id, companyName: existingCli.company_name };
       resolvedClientBySourceId.set(input.rawClientId, entry);
-      const nk = normalizeCompanyNameKey(existingCli.companyName);
-      if (nk && !resolvedClientByNormName.has(nk)) {
-        resolvedClientByNormName.set(nk, entry);
-      }
+      const nk = normalizeCompanyNameKey(existingCli.company_name);
+      if (nk && !resolvedClientByNormName.has(nk)) resolvedClientByNormName.set(nk, entry);
       return entry;
     }
 
     const normCompany = normalizeCompanyNameKey(input.rawClientName);
-
-    // 3. Lookup via export map by normalized company_name
     if (normCompany && resolvedClientByNormName.has(normCompany)) {
       const entry = resolvedClientByNormName.get(normCompany)!;
-      if (input.rawClientId) {
-        resolvedClientBySourceId.set(input.rawClientId, entry);
-      }
+      if (input.rawClientId) resolvedClientBySourceId.set(input.rawClientId, entry);
       return entry;
     }
-
-    // 4. Lookup against existing clients in workspace by normalized company_name
     if (normCompany && existingClientByNormName.has(normCompany)) {
       const existingCli = existingClientByNormName.get(normCompany)!;
-      const entry = { id: existingCli.id, companyName: existingCli.companyName };
+      const entry = { id: existingCli.id, companyName: existingCli.company_name };
       resolvedClientByNormName.set(normCompany, entry);
-      if (input.rawClientId) {
-        resolvedClientBySourceId.set(input.rawClientId, entry);
-      }
+      if (input.rawClientId) resolvedClientBySourceId.set(input.rawClientId, entry);
       return entry;
     }
 
-    // 5. Auto-create minimal client record from company_name so child is never orphaned
     const cleanName = input.rawClientName.trim();
-    if (!cleanName) {
-      return null;
-    }
+    if (!cleanName) return null;
 
     const targetId =
       strategy === 'merge_upsert' && input.rawClientId && !usedClientIds.has(input.rawClientId)
@@ -648,242 +561,105 @@ export function planTalentHubImport(params: {
     usedClientIds.add(targetId);
 
     const sanitized = buildSanitizedClientPayload(ownerId, {
-      companyName: cleanName,
-      relationshipType: input.defaultRel,
-      pipelineStage: input.defaultRel === 'Customer' ? 'Active Client' : 'New Lead',
-      industry: '',
-      website: '',
+      company_name: cleanName,
+      status: input.defaultStatus,
       location: input.fallbackLocation ?? '',
-      primaryContactName: input.primaryContact?.fullName ?? '',
-      primaryContactTitle: input.primaryContact?.jobTitle ?? '',
-      primaryContactEmail: input.primaryContact?.email ?? '',
-      primaryContactPhone: input.primaryContact?.phone ?? '',
-      estimatedDealValue: 0,
-      feeTerms: '',
-      nextFollowUp: '',
-      notes: `Auto-created during Talent Hub import (${input.reason}).`,
+      about_us: `Auto-created during import (${input.reason}).`,
     });
 
     clientOps.push({
       mode: 'create',
       collectionName: 'clients',
       docId: targetId,
-      data: { ...sanitized, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
-      label: `Client "${sanitized.companyName}" (auto-created)`,
+      data: { ...sanitized, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+      label: `Client "${sanitized.company_name}" (auto-created)`,
       category: 'clients',
     });
     breakdownMap.clients.toCreate += 1;
 
-    const entry = { id: targetId, companyName: sanitized.companyName };
-    if (input.rawClientId) {
-      resolvedClientBySourceId.set(input.rawClientId, entry);
-    }
+    const entry = { id: targetId, companyName: sanitized.company_name };
+    if (input.rawClientId) resolvedClientBySourceId.set(input.rawClientId, entry);
     resolvedClientBySourceId.set(targetId, entry);
-    if (normCompany) {
-      resolvedClientByNormName.set(normCompany, entry);
-    }
+    if (normCompany) resolvedClientByNormName.set(normCompany, entry);
     autoCreatedClients.push({
-      companyName: sanitized.companyName,
+      companyName: sanitized.company_name,
       sourceClientId: input.rawClientId,
       resolvedClientId: targetId,
       reason: input.reason,
     });
-
     return entry;
   };
 
-  // ==========================================================
-  // STEP 2: CONTACTS SECOND (resolve parent clientId + clientName, dedupe per company)
-  // ==========================================================
+  // 2. Client Contacts (supports nullable client_id & non-unique emails)
   const usedContactIds = new Set<string>(existingContactById.keys());
-  const batchContactBySourceId = new Set<string>();
-  const batchContactByEmailKey = new Set<string>();
-  const batchContactEmailsByNameKey = new Map<string, string[]>();
-
   for (const cnt of bundle.contacts) {
-    const parentClient = resolveOrAutoCreateParentClient({
-      rawClientId: cnt.clientId,
-      rawClientName: cnt.clientName,
-      defaultRel: 'Lead',
-      reason: `Contact "${cnt.fullName}"`,
-      primaryContact: {
-        fullName: cnt.fullName,
-        jobTitle: cnt.jobTitle,
-        email: cnt.email,
-        phone: cnt.phone || cnt.mobilePhone,
-      },
-    });
+    const parentClient =
+      cnt.client_id || cnt.clientName
+        ? resolveOrAutoCreateParentClient({
+            rawClientId: cnt.client_id ?? '',
+            rawClientName: cnt.clientName,
+            defaultStatus: cnt.contact_stage === 'Active' ? 'Active' : 'Lead',
+            reason: `Contact "${cnt.full_name}"`,
+          })
+        : null;
 
-    if (!parentClient) {
-      breakdownMap.contacts.toSkipDuplicate += 1;
-      unlinkedNotices.push(
-        cnt.clientId
-          ? `Contact "${cnt.fullName}" skipped: company_id "${cnt.clientId}" did not match any client and no company_name was provided.`
-          : `Contact "${cnt.fullName}" skipped: missing both company_id and company_name.`
-      );
-      continue;
-    }
-
-    const emailNormalized = normEmail(cnt.email);
-    const emailKey = emailNormalized ? `${parentClient.id}::email::${emailNormalized}` : '';
-    const normPerson = normalizePersonNameKey(cnt.fullName);
-    const nameKey =
-      normPerson && normPerson !== 'unnamed contact'
-        ? `${parentClient.id}::name::${normPerson}`
-        : '';
-
-    const batchEmailsForName = nameKey ? batchContactEmailsByNameKey.get(nameKey) : undefined;
-    const isBatchNameConflict =
-      Boolean(batchEmailsForName) &&
-      batchEmailsForName!.some(
-        (seenEmail) => !emailNormalized || !seenEmail || seenEmail === emailNormalized
-      );
-
-    // Intra-batch duplicate prevention for the same company
-    if (
-      (cnt.sourceId && batchContactBySourceId.has(cnt.sourceId)) ||
-      (emailKey && batchContactByEmailKey.has(emailKey)) ||
-      isBatchNameConflict
-    ) {
-      breakdownMap.contacts.toSkipDuplicate += 1;
-      duplicateNotices.push(
-        `Duplicate contact "${cnt.fullName}" (${cnt.email || 'no email'}) at ${parentClient.companyName} in export file skipped.`
-      );
-      continue;
-    }
-
-    // Existing workspace duplicate check for the same company (ID, email+company, or normalized name+company)
-    const nameCandidates = nameKey ? existingContactByNameKey.get(nameKey) ?? [] : [];
-    const matchedByName = nameCandidates.find((candidate) => {
-      const candidateEmail = normEmail(candidate.email);
-      return !emailNormalized || !candidateEmail || emailNormalized === candidateEmail;
-    });
+    const resolvedClientId = parentClient?.id ?? null;
 
     const matchedExisting =
-      (cnt.sourceId && strategy === 'merge_upsert'
-        ? existingContactById.get(cnt.sourceId)
-        : undefined) ||
-      (emailKey ? existingContactByEmailKey.get(emailKey) : undefined) ||
-      matchedByName;
+      cnt.sourceId && strategy === 'merge_upsert' ? existingContactById.get(cnt.sourceId) : undefined;
 
     if (matchedExisting) {
-      if (strategy === 'merge_upsert') {
-        const merged = buildSanitizedContactPayload(ownerId, {
-          clientId: parentClient.id,
-          clientName: parentClient.companyName,
-          fullName: matchedExisting.fullName || cnt.fullName,
-          jobTitle: pickMerged(matchedExisting.jobTitle, cnt.jobTitle),
-          department: pickMerged(matchedExisting.department, cnt.department),
-          email: pickMerged(matchedExisting.email, cnt.email),
-          phone: pickMerged(matchedExisting.phone, cnt.phone),
-          mobilePhone: pickMerged(matchedExisting.mobilePhone, cnt.mobilePhone),
-          linkedinUrl: pickMerged(matchedExisting.linkedinUrl, cnt.linkedinUrl),
-          isPrimary: matchedExisting.isPrimary || cnt.isPrimary,
-          notes: pickMerged(matchedExisting.notes, cnt.notes),
-        });
+      const merged = buildSanitizedClientContactPayload(ownerId, {
+        ...cnt,
+        client_id: matchedExisting.client_id ?? resolvedClientId,
+        full_name: matchedExisting.full_name || cnt.full_name,
+        email: pickMerged(matchedExisting.email, cnt.email),
+        job_title: pickMerged(matchedExisting.job_title, cnt.job_title),
+        work_phone: pickMerged(matchedExisting.work_phone, cnt.work_phone),
+        mobile: pickMerged(matchedExisting.mobile, cnt.mobile),
+        linkedin_url: pickMerged(matchedExisting.linkedin_url, cnt.linkedin_url),
+        is_primary_contact: matchedExisting.is_primary_contact || cnt.is_primary_contact,
+      });
+      const { ownerId: _ignoreOwner, ...updatable } = merged;
+      contactOps.push({
+        mode: 'update',
+        collectionName: 'client_contacts',
+        docId: matchedExisting.id,
+        data: { ...updatable, updated_at: serverTimestamp() },
+        label: `Contact "${merged.full_name}"`,
+        category: 'contacts',
+        parentClientId: resolvedClientId ?? undefined,
+      });
+      breakdownMap.contacts.toUpdate += 1;
+    } else {
+      const targetContactId =
+        strategy === 'merge_upsert' && cnt.sourceId && !usedContactIds.has(cnt.sourceId)
+          ? cnt.sourceId
+          : generateRecordId('cnt');
+      usedContactIds.add(targetContactId);
 
-        const hasChanges =
-          merged.clientId !== matchedExisting.clientId ||
-          merged.clientName !== matchedExisting.clientName ||
-          merged.jobTitle !== matchedExisting.jobTitle ||
-          merged.department !== matchedExisting.department ||
-          merged.email !== matchedExisting.email ||
-          merged.phone !== matchedExisting.phone ||
-          merged.mobilePhone !== matchedExisting.mobilePhone ||
-          merged.linkedinUrl !== matchedExisting.linkedinUrl ||
-          merged.isPrimary !== matchedExisting.isPrimary ||
-          merged.notes !== matchedExisting.notes;
-
-        if (hasChanges) {
-          const { ownerId: _ignoreOwner, ...updatable } = merged;
-          contactOps.push({
-            mode: 'update',
-            collectionName: 'contacts',
-            docId: matchedExisting.id,
-            data: { ...updatable, updatedAt: serverTimestamp() },
-            label: `Contact "${merged.fullName}"`,
-            category: 'contacts',
-            parentClientId: parentClient.id,
-          });
-          breakdownMap.contacts.toUpdate += 1;
-        } else {
-          breakdownMap.contacts.toSkipDuplicate += 1;
-          duplicateNotices.push(
-            `Contact "${matchedExisting.fullName}" already exists at ${parentClient.companyName}; skipped duplicate.`
-          );
-        }
-      } else {
-        breakdownMap.contacts.toSkipDuplicate += 1;
-        duplicateNotices.push(
-          `Contact "${matchedExisting.fullName}" already exists at ${parentClient.companyName}; skipped duplicate.`
-        );
-      }
-
-      if (cnt.sourceId) batchContactBySourceId.add(cnt.sourceId);
-      if (emailKey) batchContactByEmailKey.add(emailKey);
-      if (nameKey) {
-        const list = batchContactEmailsByNameKey.get(nameKey) ?? [];
-        list.push(emailNormalized);
-        batchContactEmailsByNameKey.set(nameKey, list);
-      }
-      continue;
-    }
-
-    const targetContactId =
-      strategy === 'merge_upsert' && cnt.sourceId && !usedContactIds.has(cnt.sourceId)
-        ? cnt.sourceId
-        : generateRecordId('cnt');
-    usedContactIds.add(targetContactId);
-
-    const sanitized = buildSanitizedContactPayload(ownerId, {
-      clientId: parentClient.id,
-      clientName: parentClient.companyName,
-      fullName: cnt.fullName,
-      jobTitle: cnt.jobTitle,
-      department: cnt.department,
-      email: cnt.email,
-      phone: cnt.phone,
-      mobilePhone: cnt.mobilePhone,
-      linkedinUrl: cnt.linkedinUrl,
-      isPrimary: cnt.isPrimary,
-      notes: cnt.notes,
-    });
-
-    contactOps.push({
-      mode: 'create',
-      collectionName: 'contacts',
-      docId: targetContactId,
-      data: { ...sanitized, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
-      label: `Contact "${sanitized.fullName}"`,
-      category: 'contacts',
-      parentClientId: parentClient.id,
-    });
-    breakdownMap.contacts.toCreate += 1;
-
-    if (cnt.sourceId) batchContactBySourceId.add(cnt.sourceId);
-    if (emailKey) batchContactByEmailKey.add(emailKey);
-    if (nameKey) {
-      const list = batchContactEmailsByNameKey.get(nameKey) ?? [];
-      list.push(emailNormalized);
-      batchContactEmailsByNameKey.set(nameKey, list);
+      const sanitized = buildSanitizedClientContactPayload(ownerId, {
+        ...cnt,
+        client_id: resolvedClientId,
+      });
+      contactOps.push({
+        mode: 'create',
+        collectionName: 'client_contacts',
+        docId: targetContactId,
+        data: { ...sanitized, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+        label: `Contact "${sanitized.full_name}"`,
+        category: 'contacts',
+        parentClientId: resolvedClientId ?? undefined,
+      });
+      breakdownMap.contacts.toCreate += 1;
     }
   }
 
-  // ==========================================================
-  // STEP 3: JOBS THIRD (resolve parent clientId + clientName, dedupe per company)
-  // ==========================================================
+  // 3. Jobs
   const jobIdMap = new Map<string, string>();
-  const jobMetaMap = new Map<
-    string,
-    { title: string; jobType: Job['jobType']; clientId: string; clientName: string }
-  >();
+  const jobMetaMap = new Map<string, { title: string; job_type: Job['job_type']; client_id: string }>();
   for (const j of existing.jobs) {
-    jobMetaMap.set(j.id, {
-      title: j.title,
-      jobType: j.jobType,
-      clientId: j.clientId,
-      clientName: j.clientName,
-    });
+    jobMetaMap.set(j.id, { title: j.title, job_type: j.job_type, client_id: j.client_id });
   }
 
   const usedJobIds = new Set<string>(existingJobById.keys());
@@ -892,98 +668,55 @@ export function planTalentHubImport(params: {
 
   for (const job of bundle.jobs) {
     const parentClient = resolveOrAutoCreateParentClient({
-      rawClientId: job.clientId,
+      rawClientId: job.client_id,
       rawClientName: job.clientName,
-      defaultRel: job.jobType === 'Lead' ? 'Lead' : 'Customer',
+      defaultStatus: job.job_type === 'Lead' ? 'Lead' : 'Active',
       reason: `Job "${job.title}"`,
       fallbackLocation: job.location,
     });
 
     if (!parentClient) {
       breakdownMap.jobs.toSkipDuplicate += 1;
-      unlinkedNotices.push(
-        job.clientId
-          ? `Job "${job.title}" skipped: company_id "${job.clientId}" did not match any client and no company_name was provided.`
-          : `Job "${job.title}" skipped: missing both company_id and company_name.`
-      );
+      unlinkedNotices.push(`Job "${job.title}" skipped: missing parent client.`);
       continue;
     }
 
     const titleKey = `${parentClient.id}::title::${normalizeCompanyNameKey(job.title)}`;
-
-    // Intra-batch duplicate prevention for the same company
     const dupJobId =
-      (job.sourceId ? batchJobBySourceId.get(job.sourceId) : undefined) ||
-      batchJobByTitleKey.get(titleKey);
+      (job.sourceId ? batchJobBySourceId.get(job.sourceId) : undefined) || batchJobByTitleKey.get(titleKey);
     if (dupJobId) {
       breakdownMap.jobs.toSkipDuplicate += 1;
-      duplicateNotices.push(
-        `Duplicate job "${job.title}" at ${parentClient.companyName} in export file skipped.`
-      );
       if (job.sourceId) jobIdMap.set(job.sourceId, dupJobId);
       continue;
     }
 
-    // Existing workspace duplicate check for the same company (ID or normalized job_title + company)
     const matchedExisting =
-      (job.sourceId && strategy === 'merge_upsert'
-        ? existingJobById.get(job.sourceId)
-        : undefined) || existingJobByTitleKey.get(titleKey);
+      (job.sourceId && strategy === 'merge_upsert' ? existingJobById.get(job.sourceId) : undefined) ||
+      existingJobByTitleKey.get(titleKey);
 
     if (matchedExisting) {
-      if (strategy === 'merge_upsert' && matchedExisting.status !== 'Archived') {
-        const mergedSkills = mergeUniqueStrings(matchedExisting.requiredSkills, job.requiredSkills, 25);
+      if (strategy === 'merge_upsert' && matchedExisting.status !== 'Closed') {
         const merged = buildSanitizedJobPayload(ownerId, {
+          ...job,
+          client_id: parentClient.id,
           title: matchedExisting.title || job.title,
-          jobType: matchedExisting.jobType || job.jobType,
-          clientId: parentClient.id,
-          clientName: parentClient.companyName,
-          department: pickMerged(matchedExisting.department, job.department),
-          location: pickMerged(matchedExisting.location, job.location),
-          employmentType: matchedExisting.employmentType || job.employmentType,
-          compensationRange: pickMerged(matchedExisting.compensationRange, job.compensationRange),
-          feePercentage: matchedExisting.feePercentage || job.feePercentage,
-          status: matchedExisting.status || job.status,
-          priority: matchedExisting.priority || job.priority,
           description: pickMerged(matchedExisting.description, job.description),
-          requiredSkills: mergedSkills,
+          required_skills: mergeUniqueStrings(matchedExisting.required_skills, job.required_skills, 30),
         });
-
-        const hasChanges =
-          merged.department !== matchedExisting.department ||
-          merged.location !== matchedExisting.location ||
-          merged.compensationRange !== matchedExisting.compensationRange ||
-          merged.feePercentage !== matchedExisting.feePercentage ||
-          merged.description !== matchedExisting.description ||
-          merged.requiredSkills.length !== matchedExisting.requiredSkills.length;
-
-        if (hasChanges) {
-          const { ownerId: _ignoreOwner, ...updatable } = merged;
-          jobOps.push({
-            mode: 'update',
-            collectionName: 'jobs',
-            docId: matchedExisting.id,
-            data: { ...updatable, updatedAt: serverTimestamp() },
-            label: `Job "${merged.title}"`,
-            category: 'jobs',
-            parentClientId: parentClient.id,
-          });
-          breakdownMap.jobs.toUpdate += 1;
-        } else {
-          breakdownMap.jobs.toSkipDuplicate += 1;
-          duplicateNotices.push(
-            `Job "${matchedExisting.title}" already exists at ${parentClient.companyName}; skipped duplicate.`
-          );
-        }
+        const { ownerId: _ignoreOwner, ...updatable } = merged;
+        jobOps.push({
+          mode: 'update',
+          collectionName: 'jobs',
+          docId: matchedExisting.id,
+          data: { ...updatable, updated_at: serverTimestamp() },
+          label: `Job "${merged.title}"`,
+          category: 'jobs',
+          parentClientId: parentClient.id,
+        });
+        breakdownMap.jobs.toUpdate += 1;
       } else {
         breakdownMap.jobs.toSkipDuplicate += 1;
-        duplicateNotices.push(
-          matchedExisting.status === 'Archived'
-            ? `Job "${matchedExisting.title}" at ${parentClient.companyName} is Archived and kept unchanged.`
-            : `Job "${matchedExisting.title}" already exists at ${parentClient.companyName}; skipped duplicate.`
-        );
       }
-
       if (job.sourceId) {
         jobIdMap.set(job.sourceId, matchedExisting.id);
         batchJobBySourceId.set(job.sourceId, matchedExisting.id);
@@ -999,26 +732,14 @@ export function planTalentHubImport(params: {
     usedJobIds.add(targetJobId);
 
     const sanitized = buildSanitizedJobPayload(ownerId, {
-      title: job.title,
-      jobType: job.jobType,
-      clientId: parentClient.id,
-      clientName: parentClient.companyName,
-      department: job.department,
-      location: job.location,
-      employmentType: job.employmentType,
-      compensationRange: job.compensationRange,
-      feePercentage: job.feePercentage,
-      status: job.status,
-      priority: job.priority,
-      description: job.description,
-      requiredSkills: job.requiredSkills,
+      ...job,
+      client_id: parentClient.id,
     });
-
     jobOps.push({
       mode: 'create',
       collectionName: 'jobs',
       docId: targetJobId,
-      data: { ...sanitized, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      data: { ...sanitized, created_at: serverTimestamp(), updated_at: serverTimestamp() },
       label: `Job "${sanitized.title}"`,
       category: 'jobs',
       parentClientId: parentClient.id,
@@ -1032,118 +753,53 @@ export function planTalentHubImport(params: {
     batchJobByTitleKey.set(titleKey, targetJobId);
     jobMetaMap.set(targetJobId, {
       title: sanitized.title,
-      jobType: sanitized.jobType,
-      clientId: parentClient.id,
-      clientName: parentClient.companyName,
+      job_type: sanitized.job_type,
+      client_id: parentClient.id,
     });
   }
 
-  // ==========================================================
-  // STEP 4: CANDIDATES
-  // ==========================================================
+  // 4. Candidates + child candidate_experience & candidate_education
   const candidateIdMap = new Map<string, string>();
   const candidateMetaMap = new Map<
     string,
     {
-      fullName: string;
-      candidateNumber: string;
+      full_name: string;
+      legacy_code: string;
       email: string;
       hasResumeDoc: boolean;
       hasSummaryDoc: boolean;
-      summary: string;
-      speculativePitch: string;
-      skills: string[];
-      workHistory: Candidate['workHistory'];
+      candidate_summary: string;
+      speculative_pitch: string;
+      skill_set: string[];
     }
   >();
 
   for (const c of existing.candidates) {
     candidateMetaMap.set(c.id, {
-      fullName: c.fullName,
-      candidateNumber: c.candidateNumber,
+      full_name: c.full_name,
+      legacy_code: c.legacy_code,
       email: c.email,
-      hasResumeDoc: Boolean(c.formattedResumeDoc?.fileName),
-      hasSummaryDoc: Boolean(c.candidateSummaryDoc?.fileName),
-      summary: c.summary,
-      speculativePitch: c.speculativePitch,
-      skills: c.skills,
-      workHistory: c.workHistory,
+      hasResumeDoc: Boolean(c.formatted_resume_doc?.fileName),
+      hasSummaryDoc: Boolean(c.candidate_summary_doc?.fileName),
+      candidate_summary: c.candidate_summary,
+      speculative_pitch: c.speculative_pitch ?? '',
+      skill_set: c.skill_set ?? [],
     });
   }
 
   for (const cand of bundle.candidates) {
-    let resolvedJobId = '';
-    let resolvedClientName = cand.assignedClientName;
-
-    if (cand.assignedJobId) {
-      if (jobIdMap.has(cand.assignedJobId)) {
-        resolvedJobId = jobIdMap.get(cand.assignedJobId)!;
-      } else if (existingJobById.has(cand.assignedJobId)) {
-        resolvedJobId = cand.assignedJobId;
-      }
-
-      if (resolvedJobId) {
-        resolvedClientName = jobMetaMap.get(resolvedJobId)?.clientName || resolvedClientName;
-      } else {
-        unlinkedNotices.push(
-          `Candidate "${cand.fullName}": assigned job "${cand.assignedJobId}" not found; imported to Talent Pool.`
-        );
-      }
-    }
-
-    const canMerge =
-      strategy === 'merge_upsert' && cand.sourceId && existingCandidateById.has(cand.sourceId);
+    const canMerge = strategy === 'merge_upsert' && cand.sourceId && existingCandidateById.has(cand.sourceId);
     const targetId =
       strategy === 'create_new' || !cand.sourceId ? generateRecordId('cand') : cand.sourceId;
 
-    const candidateNumber =
-      strategy === 'create_new' && !cand.candidateNumber
-        ? generateCandidateNumber()
-        : cand.candidateNumber || generateCandidateNumber();
-
-    const sanitized = buildSanitizedCandidatePayload(ownerId, {
-      candidateNumber,
-      fullName: cand.fullName,
-      currentTitle: cand.currentTitle,
-      email: cand.email,
-      whatsappPhone: cand.whatsappPhone,
-      secondPhone: cand.secondPhone,
-      linkedinUrl: cand.linkedinUrl,
-      githubUrl: cand.githubUrl,
-      portfolioUrl: cand.portfolioUrl,
-      suburb: cand.suburb,
-      city: cand.city,
-      state: cand.state,
-      location: cand.location,
-      citizenship: cand.citizenship,
-      passportNumber: cand.passportNumber,
-      idNumber: cand.idNumber,
-      dateOfBirth: cand.dateOfBirth,
-      noticePeriod: cand.noticePeriod,
-      currentSalary: cand.currentSalary,
-      salaryFrequency: cand.salaryFrequency,
-      desiredCompensation: cand.desiredCompensation,
-      yearsExperience: cand.yearsExperience,
-      summary: cand.summary,
-      speculativePitch: cand.speculativePitch,
-      skills: cand.skills,
-      workHistory: cand.workHistory,
-      education: cand.education,
-      certifications: cand.certifications,
-      languages: cand.languages,
-      sourceFileName: cand.sourceFileName,
-      stage: cand.stage,
-      assignedJobId: resolvedJobId,
-      assignedClientName: resolvedClientName,
-      recruiterNotes: cand.recruiterNotes,
-      formattedResumeDoc: cand.formattedResumeDoc,
-      candidateSummaryDoc: cand.candidateSummaryDoc,
-      candidateType: 'Unqualified',
-      cvParsed: Boolean(cand.sourceFileName),
-      formattedResumeGenerated: Boolean(cand.formattedResumeDoc?.fileName),
-      candidateSummaryGenerated: Boolean(cand.candidateSummaryDoc?.fileName),
-      attachments: [],
-    });
+    const sanitized = buildSanitizedCandidatePayload(
+      ownerId,
+      {
+        ...cand,
+        legacy_code: cand.legacy_code || generateCandidateNumber(),
+      },
+      cand.workHistory.length
+    );
 
     if (canMerge) {
       const { ownerId: _ignoreOwner, ...updatable } = sanitized;
@@ -1151,8 +807,8 @@ export function planTalentHubImport(params: {
         mode: 'update',
         collectionName: 'candidates',
         docId: targetId,
-        data: { ...updatable, updatedAt: serverTimestamp() },
-        label: `Candidate "${sanitized.fullName}"`,
+        data: { ...updatable, updated_at: serverTimestamp() },
+        label: `Candidate "${sanitized.full_name}"`,
         category: 'candidates',
       });
       breakdownMap.candidates.toUpdate += 1;
@@ -1161,40 +817,80 @@ export function planTalentHubImport(params: {
         mode: 'create',
         collectionName: 'candidates',
         docId: targetId,
-        data: { ...sanitized, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
-        label: `Candidate "${sanitized.fullName}"`,
+        data: { ...sanitized, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+        label: `Candidate "${sanitized.full_name}"`,
         category: 'candidates',
       });
       breakdownMap.candidates.toCreate += 1;
+
+      for (const exp of cand.workHistory) {
+        const expId = generateRecordId('exp');
+        const expPayload = buildSanitizedCandidateExperiencePayload(ownerId, {
+          candidate_id: targetId,
+          job_title: exp.role,
+          company: exp.company,
+          start_date: exp.period,
+          end_date: '',
+          is_current: exp.period.toLowerCase().includes('present'),
+          summary: exp.highlights,
+          industry: exp.industry,
+          anonymized_summary: exp.anonymizedSummary,
+        });
+        childRecordOps.push({
+          mode: 'create',
+          collectionName: 'candidate_experience',
+          docId: expId,
+          data: { ...expPayload, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+          label: `Experience "${exp.role}"`,
+          category: 'candidates',
+        });
+      }
+
+      for (const edu of cand.education) {
+        const eduId = generateRecordId('edu');
+        const eduPayload = buildSanitizedCandidateEducationPayload(ownerId, {
+          candidate_id: targetId,
+          degree: edu.degree,
+          major: '',
+          start_date: '',
+          end_date: edu.year,
+          institution: edu.institution,
+          currently_pursuing: edu.year.toLowerCase().includes('present'),
+        });
+        childRecordOps.push({
+          mode: 'create',
+          collectionName: 'candidate_education',
+          docId: eduId,
+          data: { ...eduPayload, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+          label: `Education "${edu.institution}"`,
+          category: 'candidates',
+        });
+      }
     }
 
     if (cand.sourceId) candidateIdMap.set(cand.sourceId, targetId);
     candidateMetaMap.set(targetId, {
-      fullName: sanitized.fullName,
-      candidateNumber: sanitized.candidateNumber,
+      full_name: sanitized.full_name,
+      legacy_code: sanitized.legacy_code,
       email: sanitized.email,
-      hasResumeDoc: Boolean(sanitized.formattedResumeDoc.fileName),
-      hasSummaryDoc: Boolean(sanitized.candidateSummaryDoc.fileName),
-      summary: sanitized.summary,
-      speculativePitch: sanitized.speculativePitch,
-      skills: sanitized.skills,
-      workHistory: sanitized.workHistory,
+      hasResumeDoc: Boolean(sanitized.formatted_resume_doc.fileName),
+      hasSummaryDoc: Boolean(sanitized.candidate_summary_doc.fileName),
+      candidate_summary: sanitized.candidate_summary,
+      speculative_pitch: sanitized.speculative_pitch,
+      skill_set: sanitized.skill_set,
     });
   }
 
-  // ==========================================================
-  // STEP 5: RESUMES
-  // ==========================================================
+  // 5. Resumes
   for (const resItem of bundle.resumes) {
     let targetCandidateId = '';
-
     if (resItem.candidateId && candidateIdMap.has(resItem.candidateId)) {
       targetCandidateId = candidateIdMap.get(resItem.candidateId)!;
     } else if (resItem.candidateId && candidateMetaMap.has(resItem.candidateId)) {
       targetCandidateId = resItem.candidateId;
     } else if (resItem.candidateNumber) {
       for (const [cid, meta] of candidateMetaMap.entries()) {
-        if (meta.candidateNumber.toLowerCase() === resItem.candidateNumber.toLowerCase()) {
+        if (meta.legacy_code.toLowerCase() === resItem.candidateNumber.toLowerCase()) {
           targetCandidateId = cid;
           break;
         }
@@ -1206,30 +902,20 @@ export function planTalentHubImport(params: {
           break;
         }
       }
-    } else if (resItem.candidateName) {
-      for (const [cid, meta] of candidateMetaMap.entries()) {
-        if (meta.fullName.toLowerCase() === resItem.candidateName.toLowerCase()) {
-          targetCandidateId = cid;
-          break;
-        }
-      }
     }
 
     if (!targetCandidateId || !candidateMetaMap.has(targetCandidateId)) {
       breakdownMap.resumes.toSkipDuplicate += 1;
-      unlinkedNotices.push(
-        `Resume "${resItem.fileName || resItem.candidateName || resItem.sourceId || 'entry'}" skipped: matching candidate not found.`
-      );
       continue;
     }
 
     const meta = candidateMetaMap.get(targetCandidateId)!;
     const isSummarySlot = resItem.documentType === 'candidate_summary';
-    const slotKey = isSummarySlot ? 'candidateSummaryDoc' : 'formattedResumeDoc';
+    const slotKey = isSummarySlot ? 'candidate_summary_doc' : 'formatted_resume_doc';
     const hadExistingSlot = isSummarySlot ? meta.hasSummaryDoc : meta.hasResumeDoc;
 
     const updateFields: Record<string, unknown> = {
-      updatedAt: serverTimestamp(),
+      updated_at: serverTimestamp(),
     };
 
     if (resItem.fileName) {
@@ -1241,24 +927,18 @@ export function planTalentHubImport(params: {
       };
     }
 
-    if (resItem.summary && (!meta.summary || strategy === 'merge_upsert')) {
-      updateFields.summary = clamp(resItem.summary, 3000);
+    if (resItem.summary && (!meta.candidate_summary || strategy === 'merge_upsert')) {
+      updateFields.candidate_summary = clamp(resItem.summary, 6000);
     }
-    if (resItem.speculativePitch && (!meta.speculativePitch || strategy === 'merge_upsert')) {
-      updateFields.speculativePitch = clamp(resItem.speculativePitch, 3000);
+    if (resItem.speculativePitch && (!meta.speculative_pitch || strategy === 'merge_upsert')) {
+      updateFields.speculative_pitch = clamp(resItem.speculativePitch, 4000);
     }
     if (resItem.skills.length > 0) {
-      updateFields.skills = Array.from(new Set([...meta.skills, ...resItem.skills])).slice(0, 30);
-    }
-    if (resItem.workHistory.length > 0 && (meta.workHistory.length === 0 || strategy === 'merge_upsert')) {
-      updateFields.workHistory = resItem.workHistory.slice(0, 15);
+      updateFields.skill_set = Array.from(new Set([...meta.skill_set, ...resItem.skills])).slice(0, 50);
     }
 
     if (Object.keys(updateFields).length <= 1) {
       breakdownMap.resumes.toSkipDuplicate += 1;
-      duplicateNotices.push(
-        `Resume for ${meta.fullName} skipped: no document file or profile updates present.`
-      );
       continue;
     }
 
@@ -1268,96 +948,86 @@ export function planTalentHubImport(params: {
       collectionName: 'candidates',
       docId: targetCandidateId,
       data: updateFields,
-      label: `Resume for "${meta.fullName}"`,
+      label: `Resume (${meta.full_name})`,
       category: 'resumes',
     });
-    if (hadExistingSlot) {
-      breakdownMap.resumes.toUpdate += 1;
-    } else {
-      breakdownMap.resumes.toCreate += 1;
-    }
+    if (hadExistingSlot) breakdownMap.resumes.toUpdate += 1;
+    else breakdownMap.resumes.toCreate += 1;
   }
 
-  // ==========================================================
-  // STEP 6: SUBMISSIONS
-  // ==========================================================
+  // 6. Applications
   for (const sub of bundle.submissions) {
-    const resolvedJobId = jobIdMap.get(sub.jobId) || (jobMetaMap.has(sub.jobId) ? sub.jobId : '');
-    const resolvedCandidateId =
-      candidateIdMap.get(sub.candidateId) || (candidateMetaMap.has(sub.candidateId) ? sub.candidateId : '');
+    const targetJobId = jobIdMap.get(sub.job_id) || (existingJobById.has(sub.job_id) ? sub.job_id : '');
+    const targetCandId =
+      candidateIdMap.get(sub.candidate_id) ||
+      (existingCandidateById.has(sub.candidate_id) ? sub.candidate_id : '');
 
-    if (!resolvedJobId || !resolvedCandidateId) {
+    if (!targetJobId || !targetCandId) {
       breakdownMap.submissions.toSkipDuplicate += 1;
       unlinkedNotices.push(
-        `Submission (${sub.candidateName} → ${sub.jobTitle}) skipped: linked job or candidate not found.`
+        `Application "${sub.candidateName} → ${sub.jobTitle}" skipped: missing parent job_id or candidate_id.`
       );
       continue;
     }
 
-    const jobMeta = jobMetaMap.get(resolvedJobId)!;
-    const candMeta = candidateMetaMap.get(resolvedCandidateId)!;
-    const resolvedClientId =
-      resolvedClientBySourceId.get(sub.clientId)?.id ||
-      (existingClientById.has(sub.clientId) ? sub.clientId : jobMeta.clientId);
-    const resolvedTemplateId = templateIdMap.get(sub.emailTemplateId) || sub.emailTemplateId || 'imported';
+    const canMerge = strategy === 'merge_upsert' && sub.sourceId && existingSubmissionById.has(sub.sourceId);
+    const targetAppId =
+      strategy === 'create_new' || !sub.sourceId ? generateRecordId('app') : sub.sourceId;
 
-    const canMerge =
-      strategy === 'merge_upsert' && sub.sourceId && existingSubmissionById.has(sub.sourceId);
-    const targetId =
-      strategy === 'create_new' || !sub.sourceId ? generateRecordId('sub') : sub.sourceId;
+    const jobMeta = jobMetaMap.get(targetJobId);
+    const sanitized = buildSanitizedApplicationPayload(ownerId, {
+      job_id: targetJobId,
+      candidate_id: targetCandId,
+      stage: sub.stage,
+      status: sub.status,
+      notes: `Imported application for ${sub.jobTitle}`,
+      client_id: jobMeta?.client_id ?? sub.client_id ?? null,
+      recipient_email: sub.recipient_email,
+      email_template_id: templateIdMap.get(sub.email_template_id) || sub.email_template_id,
+      email_subject: sub.email_subject,
+      email_body: sub.email_body,
+      attached_doc_type: sub.attached_doc_type,
+      attached_doc_name: sub.attached_doc_name,
+      attached_doc_url: sub.attached_doc_url,
+    });
 
     if (canMerge) {
+      const { ownerId: _ignore, ...updatable } = sanitized;
       submissionOps.push({
         mode: 'update',
-        collectionName: 'submissions',
-        docId: targetId,
-        data: {
-          status: sub.status,
-          updatedAt: serverTimestamp(),
-        },
-        label: `Submission "${candMeta.fullName} → ${jobMeta.title}"`,
+        collectionName: 'applications',
+        docId: targetAppId,
+        data: { ...updatable, updated_at: serverTimestamp() },
+        label: `Application "${sub.candidateName}"`,
         category: 'submissions',
       });
       breakdownMap.submissions.toUpdate += 1;
     } else {
       submissionOps.push({
         mode: 'create',
-        collectionName: 'submissions',
-        docId: targetId,
-        data: {
-          ownerId,
-          jobId: resolvedJobId,
-          jobTitle: clamp(sub.jobTitle || jobMeta.title, 140),
-          jobType: sub.jobType || jobMeta.jobType,
-          clientId: resolvedClientId,
-          clientName: clamp(sub.clientName || jobMeta.clientName, 120),
-          candidateId: resolvedCandidateId,
-          candidateName: clamp(sub.candidateName || candMeta.fullName, 120),
-          candidateNumber: clamp(sub.candidateNumber || candMeta.candidateNumber, 40) || 'EXP-IMPORT',
-          recipientEmail: clamp(sub.recipientEmail, 160),
-          emailTemplateId: clamp(resolvedTemplateId, 128),
-          emailSubject: clamp(sub.emailSubject, 240) || `Candidate Submission — ${jobMeta.title}`,
-          emailBody: clamp(sub.emailBody, 6000) || 'Imported submission record.',
-          attachedDocType: sub.attachedDocType,
-          attachedDocName: clamp(sub.attachedDocName, 200),
-          attachedDocUrl: clamp(sub.attachedDocUrl, 400),
-          status: sub.status,
-          submittedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        label: `Submission "${candMeta.fullName} → ${jobMeta.title}"`,
+        collectionName: 'applications',
+        docId: targetAppId,
+        data: { ...sanitized, applied_at: serverTimestamp(), updated_at: serverTimestamp() },
+        label: `Application "${sub.candidateName}"`,
         category: 'submissions',
       });
       breakdownMap.submissions.toCreate += 1;
     }
   }
 
-  const categories = Object.values(breakdownMap);
-  const totalToCommit = categories.reduce((sum, c) => sum + c.toCreate + c.toUpdate, 0);
+  const totalToCommit =
+    clientOps.length +
+    templateOps.length +
+    contactOps.length +
+    jobOps.length +
+    candidateOps.length +
+    childRecordOps.length +
+    resumeOps.length +
+    submissionOps.length;
 
   return {
     strategy,
-    categories,
+    categories: Object.values(breakdownMap),
     autoCreatedClients,
     duplicateNotices,
     unlinkedNotices,
@@ -1367,6 +1037,7 @@ export function planTalentHubImport(params: {
     contactOps,
     jobOps,
     candidateOps,
+    childRecordOps,
     resumeOps,
     submissionOps,
   };
@@ -1378,186 +1049,86 @@ export async function executeTalentHubImport(params: {
   strategy: ImportConflictStrategy;
   existing: {
     clients: Client[];
-    contacts?: Contact[];
+    contacts?: ClientContact[];
     jobs: Job[];
     candidates: Candidate[];
-    submissions: Submission[];
+    applications?: Application[];
+    submissions?: Application[];
     emailTemplates: EmailTemplate[];
   };
   onProgress?: (progress: ImportProgressUpdate) => void;
 }): Promise<ImportExecutionSummary> {
   const { ownerId, bundle, strategy, existing, onProgress } = params;
   const plan = planTalentHubImport({ ownerId, bundle, strategy, existing });
-
-  const issues: string[] = [
-    ...plan.unlinkedNotices,
-    ...plan.duplicateNotices,
-  ];
+  const issues: string[] = [...plan.duplicateNotices, ...plan.unlinkedNotices];
 
   const countsMap: Record<TransferEntityCategory, CategoryImportCounts> = {
     clients: { category: 'clients', label: 'Clients & Leads', imported: 0, updated: 0, skipped: 0 },
-    contacts: { category: 'contacts', label: 'Contacts', imported: 0, updated: 0, skipped: 0 },
+    contacts: { category: 'contacts', label: 'Client Contacts', imported: 0, updated: 0, skipped: 0 },
     jobs: { category: 'jobs', label: 'Jobs & Leads', imported: 0, updated: 0, skipped: 0 },
     candidates: { category: 'candidates', label: 'Candidates', imported: 0, updated: 0, skipped: 0 },
-    submissions: { category: 'submissions', label: 'Submissions', imported: 0, updated: 0, skipped: 0 },
+    submissions: { category: 'submissions', label: 'Applications', imported: 0, updated: 0, skipped: 0 },
     resumes: { category: 'resumes', label: 'Resumes', imported: 0, updated: 0, skipped: 0 },
     emailTemplates: { category: 'emailTemplates', label: 'Email Templates', imported: 0, updated: 0, skipped: 0 },
   };
 
-  // Pre-seed planned skips (duplicates / unlinked)
-  for (const cat of plan.categories) {
-    countsMap[cat.category].skipped += cat.toSkipDuplicate;
-  }
-
-  const totalOps =
-    plan.clientOps.length +
-    plan.templateOps.length +
-    plan.contactOps.length +
-    plan.jobOps.length +
-    plan.candidateOps.length +
-    plan.resumeOps.length +
-    plan.submissionOps.length;
+  const totalOps = Math.max(1, plan.totalToCommit);
   const tracker = { completedOps: 0, totalOps };
-  const totalPhases = 6;
+  const totalPhases = 7;
 
-  onProgress?.({
-    phase: 'Preparing parent-first import batches...',
+  await commitOpsSafely(plan.clientOps, countsMap, issues, {
+    phase: 'Importing Clients',
     phaseIndex: 1,
     totalPhases,
-    completedOps: 0,
-    totalOps,
-    batchIndex: 0,
-    totalBatches: Math.max(1, Math.ceil((plan.clientOps.length + plan.templateOps.length) / CHUNK_SIZE)),
-    percent: 0,
+    tracker,
+    onProgress,
   });
-
-  const existingClientIds = new Set(existing.clients.map((c) => c.id));
-
-  // ==========================================
-  // PHASE 1: Clients (explicit + auto-created) & Email Templates
-  // ==========================================
-  const phase1Done = await commitOpsSafely(
-    [...plan.clientOps, ...plan.templateOps],
-    countsMap,
-    issues,
-    {
-      phase: 'Importing Clients & Templates',
-      phaseIndex: 1,
-      totalPhases,
-      tracker,
-      onProgress,
-    }
-  );
-
-  const availableClientIds = new Set<string>(existingClientIds);
-  for (const op of plan.clientOps) {
-    if (phase1Done.has(`clients:${op.docId}`)) {
-      availableClientIds.add(op.docId);
-    }
-  }
-
-  // ==========================================
-  // PHASE 2: Contacts (strictly requires committed parent client)
-  // ==========================================
-  const validContactOps: PendingWriteOp[] = [];
-  for (const op of plan.contactOps) {
-    if (op.parentClientId && !availableClientIds.has(op.parentClientId)) {
-      countsMap.contacts.skipped += 1;
-      tracker.completedOps += 1;
-      issues.push(`${op.label} skipped: parent client failed to save.`);
-      continue;
-    }
-    validContactOps.push(op);
-  }
-  await commitOpsSafely(validContactOps, countsMap, issues, {
-    phase: 'Linking & Importing Contacts',
+  await commitOpsSafely(plan.templateOps, countsMap, issues, {
+    phase: 'Importing Email Templates',
     phaseIndex: 2,
     totalPhases,
     tracker,
     onProgress,
   });
-
-  // ==========================================
-  // PHASE 3: Jobs (strictly requires committed parent client)
-  // ==========================================
-  const validJobOps: PendingWriteOp[] = [];
-  for (const op of plan.jobOps) {
-    if (op.parentClientId && !availableClientIds.has(op.parentClientId)) {
-      countsMap.jobs.skipped += 1;
-      tracker.completedOps += 1;
-      issues.push(`${op.label} skipped: parent client failed to save.`);
-      continue;
-    }
-    validJobOps.push(op);
-  }
-  const phase3Done = await commitOpsSafely(validJobOps, countsMap, issues, {
-    phase: 'Linking & Importing Jobs',
+  await commitOpsSafely(plan.contactOps, countsMap, issues, {
+    phase: 'Importing Client Contacts',
     phaseIndex: 3,
     totalPhases,
     tracker,
     onProgress,
   });
-
-  // ==========================================
-  // PHASE 4: Candidates
-  // ==========================================
-  const phase4Done = await commitOpsSafely(plan.candidateOps, countsMap, issues, {
-    phase: 'Importing Candidates',
+  await commitOpsSafely(plan.jobOps, countsMap, issues, {
+    phase: 'Importing Jobs',
     phaseIndex: 4,
     totalPhases,
     tracker,
     onProgress,
   });
-
-  // ==========================================
-  // PHASE 5: Resumes (updateDoc on existing/committed candidates)
-  // ==========================================
-  const existingCandidateIds = new Set(existing.candidates.map((c) => c.id));
-  const validResumeOps = plan.resumeOps.filter((op) => {
-    const ok = existingCandidateIds.has(op.docId) || phase4Done.has(`candidates:${op.docId}`);
-    if (!ok) {
-      countsMap.resumes.skipped += 1;
-      tracker.completedOps += 1;
-      issues.push(`${op.label} skipped: parent candidate failed to save.`);
-    }
-    return ok;
-  });
-
-  await commitOpsSafely(validResumeOps, countsMap, issues, {
-    phase: 'Attaching Resumes',
+  await commitOpsSafely(plan.candidateOps, countsMap, issues, {
+    phase: 'Importing Candidates',
     phaseIndex: 5,
     totalPhases,
     tracker,
     onProgress,
   });
-
-  // ==========================================
-  // PHASE 6: Submissions
-  // ==========================================
-  const existingJobIds = new Set(existing.jobs.map((j) => j.id));
-  const validSubmissionOps = plan.submissionOps.filter((op) => {
-    const jobId = String(op.data.jobId || '');
-    const candidateId = String(op.data.candidateId || '');
-    const jobOk = existingJobIds.has(jobId) || phase3Done.has(`jobs:${jobId}`);
-    const candOk = existingCandidateIds.has(candidateId) || phase4Done.has(`candidates:${candidateId}`);
-    if (!jobOk || !candOk) {
-      countsMap.submissions.skipped += 1;
-      tracker.completedOps += 1;
-      issues.push(`${op.label} skipped: linked job or candidate was not committed.`);
-      return false;
-    }
-    return true;
-  });
-  await commitOpsSafely(validSubmissionOps, countsMap, issues, {
-    phase: 'Importing Submissions',
+  await commitOpsSafely(plan.childRecordOps, countsMap, issues, {
+    phase: 'Importing Experience & Education',
     phaseIndex: 6,
+    totalPhases,
+    tracker,
+    onProgress,
+    skipCountIncrement: true,
+  });
+  await commitOpsSafely([...plan.resumeOps, ...plan.submissionOps], countsMap, issues, {
+    phase: 'Importing Resumes & Applications',
+    phaseIndex: 7,
     totalPhases,
     tracker,
     onProgress,
   });
 
   onProgress?.({
-    phase: 'Finalizing import summary...',
+    phase: 'Import complete',
     phaseIndex: totalPhases,
     totalPhases,
     completedOps: totalOps,
@@ -1578,12 +1149,12 @@ export async function executeTalentHubImport(params: {
         ownerId,
         entityType: 'Client',
         entityId: generateRecordId('imp'),
-        entityName: 'Talent Hub Import',
-        actionType: 'Note Logged',
-        summary: `Imported from ${bundle.sourceApp} (${strategy === 'merge_upsert' ? 'Merge/Upsert' : 'Create as New'}): ${totalImported} created, ${totalUpdated} updated, ${totalSkipped} skipped`,
+        entityName: 'CRM/ATS Import',
+        actionType: 'Migration Imported',
+        summary: `Imported from ${bundle.sourceApp}: ${totalImported} created, ${totalUpdated} updated, ${totalSkipped} skipped`,
       });
     } catch {
-      // Non-fatal if activity log fails
+      // Non-fatal
     }
   }
 
@@ -1599,7 +1170,7 @@ export async function executeTalentHubImport(params: {
 }
 
 // ==========================================================
-// Zoho Recruit Multi-CSV Candidate Import (150-op chunked batches)
+// Zoho Recruit Multi-CSV Candidate Import (Normalized Relational Writes)
 // ==========================================================
 export type ZohoImportStrategy = 'merge_upsert' | 'skip_existing' | 'create_new';
 
@@ -1611,6 +1182,7 @@ export interface PlannedZohoCandidateImport {
   toSkip: number;
   notices: string[];
   ops: PendingWriteOp[];
+  childOps: PendingWriteOp[];
 }
 
 export interface ZohoImportExecutionSummary {
@@ -1621,56 +1193,11 @@ export interface ZohoImportExecutionSummary {
   issues: string[];
 }
 
-function mergeWorkHistoryEntries(
-  existingList: WorkHistoryEntry[],
-  incomingList: WorkHistoryEntry[]
-): WorkHistoryEntry[] {
-  const seen = new Set(
-    existingList.map(
-      (w) =>
-        `${w.company.trim().toLowerCase()}|${w.role.trim().toLowerCase()}|${w.period.trim().toLowerCase()}`
-    )
-  );
-  const merged = [...existingList];
-  for (const item of incomingList) {
-    const key = `${item.company.trim().toLowerCase()}|${item.role.trim().toLowerCase()}|${item.period.trim().toLowerCase()}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(item);
-    }
-    if (merged.length >= FIELD_LIMITS.workHistoryMax) break;
-  }
-  return merged;
-}
-
-function mergeEducationEntries(
-  existingList: EducationEntry[],
-  incomingList: EducationEntry[]
-): EducationEntry[] {
-  const seen = new Set(
-    existingList.map(
-      (e) => `${e.institution.trim().toLowerCase()}|${e.degree.trim().toLowerCase()}`
-    )
-  );
-  const merged = [...existingList];
-  for (const item of incomingList) {
-    const key = `${item.institution.trim().toLowerCase()}|${item.degree.trim().toLowerCase()}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(item);
-    }
-    if (merged.length >= FIELD_LIMITS.educationMax) break;
-  }
-  return merged;
-}
-
 function mergeAttachmentsList(
-  existingList: CandidateAttachment[],
-  incomingList: CandidateAttachment[]
+  existingList: CandidateAttachment[] = [],
+  incomingList: CandidateAttachment[] = []
 ): CandidateAttachment[] {
-  const seen = new Set(
-    existingList.map((a) => `${a.label}|${a.fileName.trim().toLowerCase()}`)
-  );
+  const seen = new Set(existingList.map((a) => `${a.label}|${a.fileName.trim().toLowerCase()}`));
   const merged = [...existingList];
   for (const att of incomingList) {
     const key = `${att.label}|${att.fileName.trim().toLowerCase()}`;
@@ -1683,28 +1210,20 @@ function mergeAttachmentsList(
   return merged;
 }
 
-function appendRecruiterNotes(existingNotes: string, incomingNotes: string): string {
-  const cur = existingNotes.trim();
-  const inc = incomingNotes.trim();
-  if (!inc) return cur;
-  if (!cur) return inc.slice(0, FIELD_LIMITS.notesMax);
-  const fingerprint = inc.slice(0, 80);
-  if (cur.includes(fingerprint)) return cur;
-  return `${cur}\n\n${inc}`.slice(0, FIELD_LIMITS.notesMax);
-}
-
-function buildZohoFallbackMatchKeys(cand: Pick<AssembledZohoCandidate, 'fullName' | 'whatsappPhone' | 'secondPhone' | 'idNumber' | 'passportNumber'> | Pick<Candidate, 'fullName' | 'whatsappPhone' | 'secondPhone' | 'idNumber' | 'passportNumber'>): string[] {
-  const normName = normalizeZohoPersonName(cand.fullName);
+function buildZohoFallbackMatchKeys(
+  cand: Pick<AssembledZohoCandidate, 'full_name' | 'mobile' | 'phone' | 'id_number' | 'passport_number'>
+): string[] {
+  const normName = normalizeZohoPersonName(cand.full_name);
   if (!normName || normName === 'unnamed candidate') return [];
 
   const keys: string[] = [];
-  const p1 = normalizeZohoPhoneDigits(cand.whatsappPhone);
-  const p2 = normalizeZohoPhoneDigits(cand.secondPhone);
+  const p1 = normalizeZohoPhoneDigits(cand.mobile);
+  const p2 = normalizeZohoPhoneDigits(cand.phone);
   if (p1) keys.push(`${normName}::phone::${p1}`);
   if (p2) keys.push(`${normName}::phone::${p2}`);
 
-  const idNorm = (cand.idNumber || '').trim().toLowerCase();
-  const passNorm = (cand.passportNumber || '').trim().toLowerCase();
+  const idNorm = (cand.id_number || '').trim().toLowerCase();
+  const passNorm = (cand.passport_number || '').trim().toLowerCase();
   if (idNorm) keys.push(`${normName}::id::${idNorm}`);
   if (passNorm) keys.push(`${normName}::id::${passNorm}`);
 
@@ -1719,24 +1238,23 @@ export function planZohoCandidatesImport(params: {
 }): PlannedZohoCandidateImport {
   const { ownerId, bundle, strategy, existingCandidates } = params;
 
+  const existingById = new Map<string, Candidate>();
   const existingByEmail = new Map<string, Candidate>();
   const existingByFallbackKey = new Map<string, Candidate>();
 
   for (const c of existingCandidates) {
+    existingById.set(c.id, c);
     const em = normalizeZohoEmail(c.email);
-    if (em && !existingByEmail.has(em)) {
-      existingByEmail.set(em, c);
-    }
+    if (em && !existingByEmail.has(em)) existingByEmail.set(em, c);
     for (const fk of buildZohoFallbackMatchKeys(c)) {
-      if (!existingByFallbackKey.has(fk)) {
-        existingByFallbackKey.set(fk, c);
-      }
+      if (!existingByFallbackKey.has(fk)) existingByFallbackKey.set(fk, c);
     }
   }
 
   const batchSeenEmails = new Set<string>();
   const batchSeenFallbackKeys = new Set<string>();
   const ops: PendingWriteOp[] = [];
+  const childOps: PendingWriteOp[] = [];
   const notices: string[] = [];
 
   let toCreate = 0;
@@ -1747,7 +1265,6 @@ export function planZohoCandidatesImport(params: {
     const normEmailKey = normalizeZohoEmail(cand.email);
     const fallbackKeys = buildZohoFallbackMatchKeys(cand);
 
-    // Intra-batch deduplication (email, or fullName + phone/ID when email is blank)
     const isIntraDuplicate =
       (normEmailKey && batchSeenEmails.has(normEmailKey)) ||
       (!normEmailKey && fallbackKeys.some((fk) => batchSeenFallbackKeys.has(fk)));
@@ -1755,7 +1272,7 @@ export function planZohoCandidatesImport(params: {
     if (isIntraDuplicate) {
       toSkip += 1;
       notices.push(
-        `Duplicate row in Zoho CSV for "${cand.fullName}" (${cand.email || cand.whatsappPhone || cand.zohoCandidateId}) skipped.`
+        `Duplicate row in Zoho CSV for "${cand.full_name}" (${cand.email || cand.mobile || cand.zohoCandidateId}) skipped.`
       );
       continue;
     }
@@ -1763,211 +1280,218 @@ export function planZohoCandidatesImport(params: {
     if (normEmailKey) batchSeenEmails.add(normEmailKey);
     for (const fk of fallbackKeys) batchSeenFallbackKeys.add(fk);
 
-    // Existing ATS candidate lookup:
-    // Match by normalized email, OR normalized fullName + phone/ID when email is blank
-    let matchedExisting: Candidate | undefined;
-    if (normEmailKey) {
-      matchedExisting = existingByEmail.get(normEmailKey);
-    } else {
-      for (const fk of fallbackKeys) {
-        const hit = existingByFallbackKey.get(fk);
-        if (hit) {
-          matchedExisting = hit;
-          break;
+    let matchedExisting: Candidate | undefined = existingById.get(cand.zohoCandidateId);
+    if (!matchedExisting) {
+      if (normEmailKey) matchedExisting = existingByEmail.get(normEmailKey);
+      else {
+        for (const fk of fallbackKeys) {
+          const hit = existingByFallbackKey.get(fk);
+          if (hit) {
+            matchedExisting = hit;
+            break;
+          }
         }
       }
     }
 
     if (matchedExisting && strategy === 'skip_existing') {
       toSkip += 1;
-      notices.push(
-        `Skipped existing candidate "${matchedExisting.fullName}" (${matchedExisting.email || matchedExisting.whatsappPhone || 'matched'}).`
-      );
+      notices.push(`Skipped existing candidate "${matchedExisting.full_name}".`);
       continue;
     }
 
     if (matchedExisting && strategy === 'merge_upsert') {
-      if (matchedExisting.stage === 'Archived') {
+      if (matchedExisting.candidate_stage === 'Archived') {
         toSkip += 1;
-        notices.push(
-          `Skipped Archived candidate "${matchedExisting.fullName}"; archived records cannot be modified.`
-        );
+        notices.push(`Skipped Archived candidate "${matchedExisting.full_name}".`);
         continue;
       }
 
-      const mergedAttachments = mergeAttachmentsList(matchedExisting.attachments, cand.attachments);
-      const mergedSkills = mergeUniqueStrings(matchedExisting.skills, cand.skills, FIELD_LIMITS.skillsMax);
-      const mergedCerts = mergeUniqueStrings(
-        matchedExisting.certifications,
-        cand.certifications,
-        FIELD_LIMITS.certificationsMax
+      const sanitized = buildSanitizedCandidatePayload(
+        ownerId,
+        {
+          legacy_code: pickMerged(matchedExisting.legacy_code, cand.legacy_code),
+          first_name: pickMerged(matchedExisting.first_name, cand.first_name),
+          last_name: pickMerged(matchedExisting.last_name, cand.last_name),
+          full_name:
+            matchedExisting.full_name && matchedExisting.full_name !== 'Unnamed Candidate'
+              ? matchedExisting.full_name
+              : cand.full_name,
+          current_job_title: pickMerged(matchedExisting.current_job_title, cand.current_job_title),
+          current_employer: pickMerged(matchedExisting.current_employer, cand.current_employer),
+          email: pickMerged(matchedExisting.email, cand.email),
+          secondary_email: pickMerged(matchedExisting.secondary_email, cand.secondary_email),
+          mobile: pickMerged(matchedExisting.mobile, cand.mobile),
+          phone: pickMerged(matchedExisting.phone, cand.phone),
+          linkedin_url: pickMerged(matchedExisting.linkedin_url, cand.linkedin_url),
+          sharepoint_url: pickMerged(matchedExisting.sharepoint_url, cand.sharepoint_url),
+          street: pickMerged(matchedExisting.street, cand.street),
+          city: pickMerged(matchedExisting.city, cand.city),
+          state_province: pickMerged(matchedExisting.state_province, cand.state_province),
+          zip_code: pickMerged(matchedExisting.zip_code, cand.zip_code),
+          country: pickMerged(matchedExisting.country, cand.country),
+          region: pickMerged(matchedExisting.region, cand.region),
+          municipality: pickMerged(matchedExisting.municipality, cand.municipality),
+          current_location: pickMerged(matchedExisting.current_location, cand.current_location),
+          citizenship: pickMerged(matchedExisting.citizenship, cand.citizenship),
+          passport_number: pickMerged(matchedExisting.passport_number, cand.passport_number),
+          id_number: pickMerged(matchedExisting.id_number, cand.id_number),
+          date_of_birth: pickMerged(matchedExisting.date_of_birth, cand.date_of_birth),
+          notice_period: pickMerged(matchedExisting.notice_period, cand.notice_period),
+          current_salary: matchedExisting.current_salary || cand.current_salary,
+          expected_salary: matchedExisting.expected_salary || cand.expected_salary,
+          current_rate: matchedExisting.current_rate || cand.current_rate,
+          expected_rate: matchedExisting.expected_rate || cand.expected_rate,
+          rate_to_client: matchedExisting.rate_to_client || cand.rate_to_client,
+          current_annual_package: matchedExisting.current_annual_package || cand.current_annual_package,
+          current_benefits: pickMerged(matchedExisting.current_benefits, cand.current_benefits),
+          annual_leave_days: matchedExisting.annual_leave_days || cand.annual_leave_days,
+          salary_frequency: matchedExisting.salary_frequency || cand.salary_frequency,
+          currency: pickMerged(matchedExisting.currency, cand.currency),
+          experience_years: matchedExisting.experience_years || cand.experience_years,
+          highest_qualification: pickMerged(matchedExisting.highest_qualification, cand.highest_qualification),
+          candidate_summary: pickMerged(matchedExisting.candidate_summary, cand.candidate_summary),
+          speculative_pitch: pickMerged(matchedExisting.speculative_pitch, cand.speculative_pitch),
+          skill_set: mergeUniqueStrings(matchedExisting.skill_set, cand.skill_set, 50),
+          top_technical_skills: pickMerged(matchedExisting.top_technical_skills, cand.top_technical_skills),
+          technologies_tools: pickMerged(matchedExisting.technologies_tools, cand.technologies_tools),
+          certifications: mergeUniqueStrings(
+            matchedExisting.certifications,
+            cand.certifications,
+            FIELD_LIMITS.certificationsMax
+          ),
+          languages: mergeUniqueStrings(matchedExisting.languages, cand.languages, FIELD_LIMITS.languagesMax),
+          open_to_relocation: matchedExisting.open_to_relocation || cand.open_to_relocation,
+          open_to_contract: matchedExisting.open_to_contract || cand.open_to_contract,
+          open_to_permanent: matchedExisting.open_to_permanent ?? cand.open_to_permanent,
+          candidate_status: pickMerged(matchedExisting.candidate_status, cand.candidate_status),
+          candidate_stage: matchedExisting.candidate_stage || cand.candidate_stage,
+          source: pickMerged(matchedExisting.source, cand.source),
+          origin: pickMerged(matchedExisting.origin, cand.origin),
+          is_active: matchedExisting.is_active ?? cand.is_active,
+          is_hot: matchedExisting.is_hot || cand.is_hot,
+          is_fresh: matchedExisting.is_fresh || cand.is_fresh,
+          is_unqualified: matchedExisting.is_unqualified || cand.is_unqualified,
+          reason_for_rejection: pickMerged(matchedExisting.reason_for_rejection, cand.reason_for_rejection),
+          rating: matchedExisting.rating || cand.rating,
+          qualified: matchedExisting.qualified || cand.qualified,
+          technical_recruiter: pickMerged(matchedExisting.technical_recruiter, cand.technical_recruiter),
+          sent_to_recruitment_lead: matchedExisting.sent_to_recruitment_lead || cand.sent_to_recruitment_lead,
+          sent_to_technical_lead: matchedExisting.sent_to_technical_lead || cand.sent_to_technical_lead,
+          tl_approved: matchedExisting.tl_approved || cand.tl_approved,
+          rl_approved: matchedExisting.rl_approved || cand.rl_approved,
+          assignment_completed: matchedExisting.assignment_completed || cand.assignment_completed,
+          assignment_location: pickMerged(matchedExisting.assignment_location, cand.assignment_location),
+          tech_assignment: pickMerged(matchedExisting.tech_assignment, cand.tech_assignment),
+          ikm_tested: matchedExisting.ikm_tested || cand.ikm_tested,
+          ikm_1_subject: pickMerged(matchedExisting.ikm_1_subject, cand.ikm_1_subject),
+          ikm_1_score: pickMerged(matchedExisting.ikm_1_score, cand.ikm_1_score),
+          ikm_1_percentile: pickMerged(matchedExisting.ikm_1_percentile, cand.ikm_1_percentile),
+          ikm_2_subject: pickMerged(matchedExisting.ikm_2_subject, cand.ikm_2_subject),
+          ikm_2_score: pickMerged(matchedExisting.ikm_2_score, cand.ikm_2_score),
+          ikm_2_percentile: pickMerged(matchedExisting.ikm_2_percentile, cand.ikm_2_percentile),
+          source_file_name: pickMerged(matchedExisting.source_file_name, cand.source_file_name),
+          cv_parsed: matchedExisting.cv_parsed || cand.cv_parsed,
+          formatted_resume_generated:
+            matchedExisting.formatted_resume_generated || cand.formatted_resume_generated,
+          candidate_summary_generated:
+            matchedExisting.candidate_summary_generated || cand.candidate_summary_generated,
+          formatted_resume_doc: matchedExisting.formatted_resume_doc?.fileName
+            ? matchedExisting.formatted_resume_doc
+            : cand.formatted_resume_doc,
+          candidate_summary_doc: matchedExisting.candidate_summary_doc?.fileName
+            ? matchedExisting.candidate_summary_doc
+            : cand.candidate_summary_doc,
+          attachments: mergeAttachmentsList(matchedExisting.attachments, cand.attachments),
+        },
+        cand.experienceRecords.length
       );
-      const mergedLangs = mergeUniqueStrings(
-        matchedExisting.languages,
-        cand.languages,
-        FIELD_LIMITS.languagesMax
-      );
-      const mergedWork = mergeWorkHistoryEntries(matchedExisting.workHistory, cand.workHistory);
-      const mergedEdu = mergeEducationEntries(matchedExisting.education, cand.education);
-      const mergedNotes = appendRecruiterNotes(matchedExisting.recruiterNotes, cand.recruiterNotes);
-
-      const mergedFormattedDoc = matchedExisting.formattedResumeDoc?.fileName
-        ? matchedExisting.formattedResumeDoc
-        : cand.formattedResumeDoc;
-      const mergedSummaryDoc = matchedExisting.candidateSummaryDoc?.fileName
-        ? matchedExisting.candidateSummaryDoc
-        : cand.candidateSummaryDoc;
-
-      const sanitized = buildSanitizedCandidatePayload(ownerId, {
-        candidateNumber: matchedExisting.candidateNumber || cand.candidateNumber || generateCandidateNumber(),
-        candidateType: matchedExisting.candidateType,
-        fullName:
-          matchedExisting.fullName && matchedExisting.fullName !== 'Unnamed Candidate'
-            ? matchedExisting.fullName
-            : cand.fullName,
-        currentTitle: pickMerged(matchedExisting.currentTitle, cand.currentTitle),
-        email: pickMerged(matchedExisting.email, cand.email),
-        whatsappPhone: pickMerged(matchedExisting.whatsappPhone, cand.whatsappPhone),
-        secondPhone: pickMerged(matchedExisting.secondPhone, cand.secondPhone),
-        linkedinUrl: pickMerged(matchedExisting.linkedinUrl, cand.linkedinUrl),
-        githubUrl: pickMerged(matchedExisting.githubUrl, cand.githubUrl),
-        portfolioUrl: pickMerged(matchedExisting.portfolioUrl, cand.portfolioUrl),
-        suburb: pickMerged(matchedExisting.suburb, cand.suburb),
-        city: pickMerged(matchedExisting.city, cand.city),
-        state: pickMerged(matchedExisting.state, cand.state),
-        location: pickMerged(matchedExisting.location, cand.location),
-        citizenship: pickMerged(matchedExisting.citizenship, cand.citizenship),
-        passportNumber: pickMerged(matchedExisting.passportNumber, cand.passportNumber),
-        idNumber: pickMerged(matchedExisting.idNumber, cand.idNumber),
-        dateOfBirth: pickMerged(matchedExisting.dateOfBirth, cand.dateOfBirth),
-        noticePeriod: matchedExisting.noticePeriod || cand.noticePeriod,
-        currentSalary: matchedExisting.currentSalary || cand.currentSalary,
-        salaryFrequency: matchedExisting.salaryFrequency || cand.salaryFrequency,
-        desiredCompensation: pickMerged(
-          matchedExisting.desiredCompensation,
-          cand.desiredCompensation
-        ),
-        yearsExperience: matchedExisting.yearsExperience || cand.yearsExperience,
-        summary: pickMerged(matchedExisting.summary, cand.summary),
-        speculativePitch: pickMerged(matchedExisting.speculativePitch, cand.speculativePitch),
-        skills: mergedSkills,
-        workHistory: mergedWork,
-        education: mergedEdu,
-        certifications: mergedCerts,
-        languages: mergedLangs,
-        sourceFileName: pickMerged(matchedExisting.sourceFileName, cand.sourceFileName),
-        cvParsed: matchedExisting.cvParsed || cand.cvParsed,
-        formattedResumeGenerated:
-          matchedExisting.formattedResumeGenerated || cand.formattedResumeGenerated,
-        candidateSummaryGenerated:
-          matchedExisting.candidateSummaryGenerated || cand.candidateSummaryGenerated,
-        attachments: mergedAttachments,
-        stage: matchedExisting.stage || cand.stage,
-        assignedJobId: matchedExisting.assignedJobId,
-        assignedClientName: matchedExisting.assignedClientName,
-        recruiterNotes: mergedNotes,
-        formattedResumeDoc: mergedFormattedDoc,
-        candidateSummaryDoc: mergedSummaryDoc,
-      });
-
-      const hasChanges =
-        sanitized.currentTitle !== matchedExisting.currentTitle ||
-        sanitized.email !== matchedExisting.email ||
-        sanitized.whatsappPhone !== matchedExisting.whatsappPhone ||
-        sanitized.secondPhone !== matchedExisting.secondPhone ||
-        sanitized.linkedinUrl !== matchedExisting.linkedinUrl ||
-        sanitized.location !== matchedExisting.location ||
-        sanitized.citizenship !== matchedExisting.citizenship ||
-        sanitized.idNumber !== matchedExisting.idNumber ||
-        sanitized.passportNumber !== matchedExisting.passportNumber ||
-        sanitized.dateOfBirth !== matchedExisting.dateOfBirth ||
-        sanitized.noticePeriod !== matchedExisting.noticePeriod ||
-        sanitized.currentSalary !== matchedExisting.currentSalary ||
-        sanitized.desiredCompensation !== matchedExisting.desiredCompensation ||
-        sanitized.yearsExperience !== matchedExisting.yearsExperience ||
-        sanitized.summary !== matchedExisting.summary ||
-        sanitized.skills.length !== matchedExisting.skills.length ||
-        sanitized.workHistory.length !== matchedExisting.workHistory.length ||
-        sanitized.education.length !== matchedExisting.education.length ||
-        sanitized.certifications.length !== matchedExisting.certifications.length ||
-        sanitized.attachments.length !== matchedExisting.attachments.length ||
-        sanitized.recruiterNotes !== matchedExisting.recruiterNotes;
-
-      if (!hasChanges) {
-        toSkip += 1;
-        notices.push(
-          `Candidate "${matchedExisting.fullName}" already up to date; no missing Zoho fields to merge.`
-        );
-        continue;
-      }
 
       const { ownerId: _ignoreOwner, ...updatable } = sanitized;
       ops.push({
         mode: 'update',
         collectionName: 'candidates',
         docId: matchedExisting.id,
-        data: { ...updatable, updatedAt: serverTimestamp() },
-        label: `Candidate "${sanitized.fullName}"`,
+        data: { ...updatable, updated_at: serverTimestamp() },
+        label: `Candidate "${sanitized.full_name}"`,
         category: 'candidates',
       });
       toUpdate += 1;
       continue;
     }
 
-    // Create new Candidate record
-    const targetId = generateRecordId('cand');
-    const sanitized = buildSanitizedCandidatePayload(ownerId, {
-      candidateNumber: cand.candidateNumber || generateCandidateNumber(),
-      candidateType: 'Unqualified',
-      fullName: cand.fullName,
-      currentTitle: cand.currentTitle,
-      email: cand.email,
-      whatsappPhone: cand.whatsappPhone,
-      secondPhone: cand.secondPhone,
-      linkedinUrl: cand.linkedinUrl,
-      githubUrl: cand.githubUrl,
-      portfolioUrl: cand.portfolioUrl,
-      suburb: cand.suburb,
-      city: cand.city,
-      state: cand.state,
-      location: cand.location,
-      citizenship: cand.citizenship,
-      passportNumber: cand.passportNumber,
-      idNumber: cand.idNumber,
-      dateOfBirth: cand.dateOfBirth,
-      noticePeriod: cand.noticePeriod,
-      currentSalary: cand.currentSalary,
-      salaryFrequency: cand.salaryFrequency,
-      desiredCompensation: cand.desiredCompensation,
-      yearsExperience: cand.yearsExperience,
-      summary: cand.summary,
-      speculativePitch: cand.speculativePitch,
-      skills: cand.skills,
-      workHistory: cand.workHistory,
-      education: cand.education,
-      certifications: cand.certifications,
-      languages: cand.languages,
-      sourceFileName: cand.sourceFileName,
-      cvParsed: cand.cvParsed,
-      formattedResumeGenerated: cand.formattedResumeGenerated,
-      candidateSummaryGenerated: cand.candidateSummaryGenerated,
-      attachments: cand.attachments,
-      stage: cand.stage,
-      assignedJobId: '',
-      assignedClientName: '',
-      recruiterNotes: cand.recruiterNotes,
-      formattedResumeDoc: cand.formattedResumeDoc,
-      candidateSummaryDoc: cand.candidateSummaryDoc,
-    });
+    const targetId =
+      strategy === 'create_new'
+        ? generateRecordId('cand')
+        : cand.zohoCandidateId || generateRecordId('cand');
+
+    const sanitized = buildSanitizedCandidatePayload(
+      ownerId,
+      {
+        ...cand,
+        legacy_code: cand.legacy_code || generateCandidateNumber(),
+      },
+      cand.experienceRecords.length
+    );
 
     ops.push({
       mode: 'create',
       collectionName: 'candidates',
       docId: targetId,
-      data: { ...sanitized, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
-      label: `Candidate "${sanitized.fullName}"`,
+      data: { ...sanitized, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+      label: `Candidate "${sanitized.full_name}"`,
       category: 'candidates',
     });
+
+    for (const exp of cand.experienceRecords) {
+      const expId = strategy === 'create_new' ? generateRecordId('exp') : exp.id;
+      const expPayload = buildSanitizedCandidateExperiencePayload(ownerId, {
+        ...exp,
+        candidate_id: targetId,
+      });
+      childOps.push({
+        mode: 'create',
+        collectionName: 'candidate_experience',
+        docId: expId,
+        data: { ...expPayload, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+        label: `Experience ${exp.job_title}`,
+        category: 'candidates',
+      });
+    }
+
+    for (const edu of cand.educationRecords) {
+      const eduId = strategy === 'create_new' ? generateRecordId('edu') : edu.id;
+      const eduPayload = buildSanitizedCandidateEducationPayload(ownerId, {
+        ...edu,
+        candidate_id: targetId,
+      });
+      childOps.push({
+        mode: 'create',
+        collectionName: 'candidate_education',
+        docId: eduId,
+        data: { ...eduPayload, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+        label: `Education ${edu.institution}`,
+        category: 'candidates',
+      });
+    }
+
+    for (const note of cand.noteRecords) {
+      const noteId = strategy === 'create_new' ? generateRecordId('note') : note.id;
+      const notePayload = buildSanitizedNotePayload(ownerId, {
+        ...note,
+        candidate_id: targetId,
+        parent_id: targetId,
+      });
+      childOps.push({
+        mode: 'create',
+        collectionName: 'notes',
+        docId: noteId,
+        data: { ...notePayload, created_at: serverTimestamp(), updated_at: serverTimestamp() },
+        label: `Note ${noteId}`,
+        category: 'candidates',
+      });
+    }
+
     toCreate += 1;
   }
 
@@ -1979,6 +1503,7 @@ export function planZohoCandidatesImport(params: {
     toSkip,
     notices,
     ops,
+    childOps,
   };
 }
 
@@ -2009,37 +1534,36 @@ export async function executeZohoCandidatesImport(params: {
     emailTemplates: { category: 'emailTemplates', label: 'Templates', imported: 0, updated: 0, skipped: 0 },
   };
 
-  const totalOps = plan.ops.length;
+  const totalOps = Math.max(1, plan.ops.length + plan.childOps.length);
   const tracker = { completedOps: 0, totalOps };
-
-  onProgress?.({
-    phase: 'Importing Zoho Recruit candidates...',
-    phaseIndex: 1,
-    totalPhases: 1,
-    completedOps: 0,
-    totalOps,
-    batchIndex: 0,
-    totalBatches: Math.max(1, Math.ceil(totalOps / ZOHO_CHUNK_SIZE)),
-    percent: 0,
-  });
 
   await commitOpsSafely(plan.ops, countsMap, issues, {
     phase: 'Importing Zoho Recruit candidates',
     phaseIndex: 1,
-    totalPhases: 1,
+    totalPhases: 2,
     tracker,
     onProgress,
     chunkSize: ZOHO_CHUNK_SIZE,
   });
 
+  await commitOpsSafely(plan.childOps, countsMap, issues, {
+    phase: 'Importing Candidate Experience, Education & Notes',
+    phaseIndex: 2,
+    totalPhases: 2,
+    tracker,
+    onProgress,
+    chunkSize: ZOHO_CHUNK_SIZE,
+    skipCountIncrement: true,
+  });
+
   onProgress?.({
     phase: 'Zoho candidate import complete',
-    phaseIndex: 1,
-    totalPhases: 1,
+    phaseIndex: 2,
+    totalPhases: 2,
     completedOps: totalOps,
     totalOps,
-    batchIndex: Math.max(1, Math.ceil(totalOps / ZOHO_CHUNK_SIZE)),
-    totalBatches: Math.max(1, Math.ceil(totalOps / ZOHO_CHUNK_SIZE)),
+    batchIndex: 1,
+    totalBatches: 1,
     percent: 100,
   });
 
@@ -2054,20 +1578,13 @@ export async function executeZohoCandidatesImport(params: {
         entityType: 'Candidate',
         entityId: generateRecordId('zoho'),
         entityName: 'Zoho Recruit CSV Import',
-        actionType: 'Note Logged',
-        summary: `Imported Zoho Recruit CSVs (${strategy}): ${imported} created, ${updated} updated, ${skipped} skipped`,
+        actionType: 'Migration Imported',
+        summary: `Imported Zoho CSVs (${strategy}): ${imported} created, ${updated} updated, ${skipped} skipped`,
       });
     } catch {
-      // Non-fatal if activity log fails
+      // Non-fatal
     }
   }
 
-  return {
-    strategy,
-    imported,
-    updated,
-    skipped,
-    issues,
-  };
+  return { strategy, imported, updated, skipped, issues };
 }
-

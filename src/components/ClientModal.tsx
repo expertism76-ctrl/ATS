@@ -7,28 +7,27 @@ import {
   type ClientInput,
 } from '../services/firestoreService';
 import {
-  CLIENT_STAGES,
+  CLIENT_STATUSES,
   type Client,
-  type ClientPipelineStage,
-  type ClientRelationshipType,
-  type Contact,
+  type ClientContact,
+  type ClientStatus,
 } from '../types';
 
 interface ClientModalProps {
   ownerId: string;
   client: Client | null;
-  contacts?: Contact[];
-  defaultRelationship?: ClientRelationshipType;
+  contacts?: ClientContact[];
+  defaultStatus?: ClientStatus;
   onClose: () => void;
   onAddContactForClient?: (clientId: string) => void;
-  onEditContact?: (contact: Contact) => void;
+  onEditContact?: (contact: ClientContact) => void;
 }
 
 export const ClientModal: React.FC<ClientModalProps> = ({
   ownerId,
   client,
   contacts = [],
-  defaultRelationship = 'Lead',
+  defaultStatus = 'Lead',
   onClose,
   onAddContactForClient,
   onEditContact,
@@ -36,36 +35,30 @@ export const ClientModal: React.FC<ClientModalProps> = ({
   const [form, setForm] = useState<ClientInput>(() =>
     client
       ? {
-          companyName: client.companyName,
-          relationshipType: client.relationshipType,
-          pipelineStage: client.pipelineStage,
-          industry: client.industry,
-          website: client.website,
-          location: client.location,
-          primaryContactName: client.primaryContactName,
-          primaryContactTitle: client.primaryContactTitle,
-          primaryContactEmail: client.primaryContactEmail,
-          primaryContactPhone: client.primaryContactPhone,
-          estimatedDealValue: client.estimatedDealValue,
-          feeTerms: client.feeTerms,
-          nextFollowUp: client.nextFollowUp,
-          notes: client.notes,
+          company_type: client.company_type || '',
+          company_name: client.company_name,
+          reg_number: client.reg_number || '',
+          industry: client.industry || '',
+          about_us: client.about_us || '',
+          website: client.website || '',
+          status: client.status,
+          location: client.location || '',
+          estimated_deal_value: client.estimated_deal_value ?? 0,
+          fee_terms: client.fee_terms || '',
+          next_follow_up: client.next_follow_up || '',
         }
       : {
-          companyName: '',
-          relationshipType: defaultRelationship,
-          pipelineStage: defaultRelationship === 'Customer' ? 'Active Client' : 'New Lead',
+          company_type: '',
+          company_name: '',
+          reg_number: '',
           industry: '',
+          about_us: '',
           website: '',
+          status: defaultStatus,
           location: '',
-          primaryContactName: '',
-          primaryContactTitle: '',
-          primaryContactEmail: '',
-          primaryContactPhone: '',
-          estimatedDealValue: 35000,
-          feeTerms: '20% Contingent',
-          nextFollowUp: new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10),
-          notes: '',
+          estimated_deal_value: 35000,
+          fee_terms: '20% Contingent',
+          next_follow_up: new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10),
         }
   );
   const [saving, setSaving] = useState(false);
@@ -73,13 +66,13 @@ export const ClientModal: React.FC<ClientModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const linkedContacts = useMemo(
-    () => (client ? contacts.filter((c) => c.clientId === client.id) : []),
+    () => (client ? contacts.filter((c) => c.client_id === client.id) : []),
     [client, contacts]
   );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.companyName.trim()) {
+    if (!form.company_name.trim()) {
       setError('Company name is required.');
       return;
     }
@@ -103,7 +96,7 @@ export const ClientModal: React.FC<ClientModalProps> = ({
     if (!client) return;
     setSaving(true);
     try {
-      await deleteClientRecord(client.id, ownerId);
+      await deleteClientRecord(ownerId, client.id);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete account.');
@@ -120,10 +113,10 @@ export const ClientModal: React.FC<ClientModalProps> = ({
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
-              {client ? `Edit ${client.companyName}` : 'Add Customer or Lead'}
+              {client ? `Edit ${client.company_name}` : 'Add Client / Company'}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Track hiring customers and prospective agency leads in Expertism CRM.
+              Normalized client company record linked to contacts, jobs, and notes.
             </p>
           </div>
           <button
@@ -138,61 +131,57 @@ export const ClientModal: React.FC<ClientModalProps> = ({
 
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">Company Name *</label>
+              <input
+                type="text"
+                required
+                value={form.company_name}
+                onChange={(e) => setForm({ ...form, company_name: e.target.value })}
+                placeholder="e.g. Aegis Payments SA"
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
+
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Account Type</label>
-              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
-                {(['Lead', 'Customer'] as ClientRelationshipType[]).map((type) => (
+              <label className="block text-xs font-medium text-slate-700 mb-1">Account Status *</label>
+              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
+                {CLIENT_STATUSES.map((st) => (
                   <button
-                    key={type}
+                    key={st}
                     type="button"
-                    onClick={() =>
-                      setForm({
-                        ...form,
-                        relationshipType: type,
-                        pipelineStage:
-                          type === 'Customer' &&
-                          ['New Lead', 'Discovery', 'Proposal Sent'].includes(form.pipelineStage)
-                            ? 'Active Client'
-                            : type === 'Lead' && ['Active Client', 'Retained'].includes(form.pipelineStage)
-                              ? 'Discovery'
-                              : form.pipelineStage,
-                      })
-                    }
+                    onClick={() => setForm({ ...form, status: st })}
                     className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                      form.relationshipType === type
+                      form.status === st
                         ? 'bg-white text-slate-900 shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    {type === 'Lead' ? 'Lead (Prospect)' : 'Active Customer'}
+                    {st}
                   </button>
                 ))}
               </div>
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Pipeline Stage</label>
-              <select
-                value={form.pipelineStage}
-                onChange={(e) => setForm({ ...form, pipelineStage: e.target.value as ClientPipelineStage })}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
-              >
-                {CLIENT_STAGES.map((st) => (
-                  <option key={st} value={st}>
-                    {st}
-                  </option>
-                ))}
-              </select>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Company Type</label>
+              <input
+                type="text"
+                placeholder="e.g. Enterprise, SME, Venture Scale-up"
+                value={form.company_type}
+                onChange={(e) => setForm({ ...form, company_type: e.target.value })}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Company Name *</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Registration Number</label>
               <input
                 type="text"
-                required
-                value={form.companyName}
-                onChange={(e) => setForm({ ...form, companyName: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                placeholder="e.g. 2018/441290/07"
+                value={form.reg_number}
+                onChange={(e) => setForm({ ...form, reg_number: e.target.value })}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
               />
             </div>
 
@@ -200,7 +189,7 @@ export const ClientModal: React.FC<ClientModalProps> = ({
               <label className="block text-xs font-medium text-slate-700 mb-1">Industry</label>
               <input
                 type="text"
-                placeholder="e.g. FinTech, Robotics, AI SaaS"
+                placeholder="e.g. FinTech, HealthTech, AI SaaS"
                 value={form.industry}
                 onChange={(e) => setForm({ ...form, industry: e.target.value })}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
@@ -211,7 +200,8 @@ export const ClientModal: React.FC<ClientModalProps> = ({
               <label className="block text-xs font-medium text-slate-700 mb-1">Location</label>
               <input
                 type="text"
-                value={form.location}
+                placeholder="e.g. Sandton, Gauteng"
+                value={form.location || ''}
                 onChange={(e) => setForm({ ...form, location: e.target.value })}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
               />
@@ -221,6 +211,7 @@ export const ClientModal: React.FC<ClientModalProps> = ({
               <label className="block text-xs font-medium text-slate-700 mb-1">Website</label>
               <input
                 type="text"
+                placeholder="https://..."
                 value={form.website}
                 onChange={(e) => setForm({ ...form, website: e.target.value })}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
@@ -228,54 +219,17 @@ export const ClientModal: React.FC<ClientModalProps> = ({
             </div>
           </div>
 
-          <div className="pt-4 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Primary Contact Name</label>
-              <input
-                type="text"
-                value={form.primaryContactName}
-                onChange={(e) => setForm({ ...form, primaryContactName: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Contact Title</label>
-              <input
-                type="text"
-                value={form.primaryContactTitle}
-                onChange={(e) => setForm({ ...form, primaryContactTitle: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Contact Email</label>
-              <input
-                type="email"
-                value={form.primaryContactEmail}
-                onChange={(e) => setForm({ ...form, primaryContactEmail: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Contact Phone</label>
-              <input
-                type="text"
-                value={form.primaryContactPhone}
-                onChange={(e) => setForm({ ...form, primaryContactPhone: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
-              />
-            </div>
-          </div>
-
           <div className="pt-4 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Est. Value ($)</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Est. Value (ZAR)</label>
               <input
                 type="number"
                 min={0}
                 step={500}
-                value={form.estimatedDealValue}
-                onChange={(e) => setForm({ ...form, estimatedDealValue: Number(e.target.value) || 0 })}
+                value={form.estimated_deal_value || 0}
+                onChange={(e) =>
+                  setForm({ ...form, estimated_deal_value: Number(e.target.value) || 0 })
+                }
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
               />
             </div>
@@ -283,8 +237,8 @@ export const ClientModal: React.FC<ClientModalProps> = ({
               <label className="block text-xs font-medium text-slate-700 mb-1">Fee Terms</label>
               <input
                 type="text"
-                value={form.feeTerms}
-                onChange={(e) => setForm({ ...form, feeTerms: e.target.value })}
+                value={form.fee_terms || ''}
+                onChange={(e) => setForm({ ...form, fee_terms: e.target.value })}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
               />
             </div>
@@ -292,20 +246,20 @@ export const ClientModal: React.FC<ClientModalProps> = ({
               <label className="block text-xs font-medium text-slate-700 mb-1">Next Follow-Up</label>
               <input
                 type="date"
-                value={form.nextFollowUp}
-                onChange={(e) => setForm({ ...form, nextFollowUp: e.target.value })}
+                value={form.next_follow_up || ''}
+                onChange={(e) => setForm({ ...form, next_follow_up: e.target.value })}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
               />
             </div>
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Account & Outreach Notes</label>
+            <label className="block text-xs font-medium text-slate-700 mb-1">About Us / Company Brief</label>
             <textarea
               rows={3}
-              value={form.notes}
-              onChange={(e) => setForm({ ...form, notes: e.target.value })}
-              placeholder="Hiring roadmap, decision-makers, proposal status..."
+              value={form.about_us}
+              onChange={(e) => setForm({ ...form, about_us: e.target.value })}
+              placeholder="Company overview, hiring roadmap, SLA terms..."
               className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
             />
           </div>
@@ -333,7 +287,7 @@ export const ClientModal: React.FC<ClientModalProps> = ({
 
               {linkedContacts.length === 0 ? (
                 <p className="text-xs text-slate-500">
-                  No contacts linked yet. Contacts added here are permanently associated with {client.companyName}.
+                  No contacts linked yet. Contacts added here are stored in client_contacts with client_id = {client.id}.
                 </p>
               ) : (
                 <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
@@ -344,18 +298,18 @@ export const ClientModal: React.FC<ClientModalProps> = ({
                     >
                       <div className="min-w-0">
                         <div className="font-medium text-slate-900 truncate">
-                          {cnt.fullName}
-                          {cnt.isPrimary ? (
+                          {cnt.full_name}
+                          {cnt.is_primary_contact ? (
                             <span className="ml-1.5 text-[11px] font-semibold text-blue-700">
                               · Primary
                             </span>
                           ) : null}
-                          {cnt.jobTitle ? (
-                            <span className="font-normal text-slate-500"> · {cnt.jobTitle}</span>
+                          {cnt.job_title ? (
+                            <span className="font-normal text-slate-500"> · {cnt.job_title}</span>
                           ) : null}
                         </div>
                         <div className="text-slate-500 truncate">
-                          {[cnt.email, cnt.phone || cnt.mobilePhone].filter(Boolean).join(' · ') ||
+                          {[cnt.email, cnt.work_phone || cnt.mobile].filter(Boolean).join(' · ') ||
                             'No contact details'}
                         </div>
                       </div>
@@ -388,7 +342,7 @@ export const ClientModal: React.FC<ClientModalProps> = ({
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                Delete Account
+                Delete Client
               </button>
             )}
             {client && confirmDelete && (
@@ -399,9 +353,7 @@ export const ClientModal: React.FC<ClientModalProps> = ({
                   onClick={handleDelete}
                   className="px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg whitespace-nowrap"
                 >
-                  {linkedContacts.length > 0
-                    ? `Delete Account & ${linkedContacts.length} Contact(s)`
-                    : 'Confirm Delete'}
+                  Confirm Delete (Unlinks Contacts & Deletes Jobs/Notes)
                 </button>
                 <button
                   type="button"
@@ -427,7 +379,7 @@ export const ClientModal: React.FC<ClientModalProps> = ({
               disabled={saving}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
             >
-              {saving ? 'Saving...' : client ? 'Save Account' : 'Create Account'}
+              {saving ? 'Saving...' : client ? 'Save Client' : 'Create Client'}
             </button>
           </div>
         </div>

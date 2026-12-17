@@ -11,12 +11,12 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  Application,
   Candidate,
   Client,
-  Contact,
+  ClientContact,
   EmailTemplate,
   Job,
-  Submission,
 } from '../types';
 import {
   buildCrmTransferBundleFromCsvs,
@@ -38,10 +38,11 @@ interface CrmCsvImportPanelProps {
   initialEntityHint?: 'clients' | 'contacts' | 'jobs' | null;
   existing: {
     clients: Client[];
-    contacts?: Contact[];
+    contacts?: ClientContact[];
     jobs: Job[];
     candidates: Candidate[];
-    submissions: Submission[];
+    applications?: Application[];
+    submissions?: Application[];
     emailTemplates: EmailTemplate[];
   };
   onImportingChange?: (importing: boolean) => void;
@@ -72,14 +73,17 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
   const [fallbackClientKey, setFallbackClientKey] = useState<string>('');
   const [isParsing, setIsParsing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [conflictStrategy, setConflictStrategy] = useState<ImportConflictStrategy>('merge_upsert');
+  const [conflictStrategy, setConflictStrategy] =
+    useState<ImportConflictStrategy>('merge_upsert');
   const [isImporting, setIsImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<ImportProgressUpdate | null>(null);
   const [summary, setSummary] = useState<ImportExecutionSummary | null>(null);
 
-  // Build available client choices for fallback linking when a Contacts or Jobs CSV omits company columns
   const fallbackClientOptions = useMemo(() => {
-    const map = new Map<string, { key: string; id: string; companyName: string; source: string }>();
+    const map = new Map<
+      string,
+      { key: string; id: string; companyName: string; source: string }
+    >();
 
     for (const f of parsedFiles) {
       if (f.assignedRole !== 'clients') continue;
@@ -115,16 +119,16 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
     }
 
     const sortedExisting = [...existing.clients].sort((a, b) =>
-      a.companyName.localeCompare(b.companyName)
+      a.company_name.localeCompare(b.company_name)
     );
     for (const c of sortedExisting) {
-      const norm = c.companyName.trim().toLowerCase();
+      const norm = c.company_name.trim().toLowerCase();
       if (!map.has(norm)) {
         map.set(norm, {
           key: `existing::${c.id}`,
           id: c.id,
-          companyName: c.companyName,
-          source: c.relationshipType,
+          companyName: c.company_name,
+          source: c.status,
         });
       }
     }
@@ -195,7 +199,9 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
       setParsedFiles(parsed);
     } catch (err) {
       setParsedFiles([]);
-      setError(err instanceof Error ? err.message : 'Unable to parse the selected CSV file(s).');
+      setError(
+        err instanceof Error ? err.message : 'Unable to parse the selected CSV file(s).'
+      );
     } finally {
       setIsParsing(false);
     }
@@ -235,7 +241,11 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
       setSummary(result);
       onImported?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unexpected failure while importing CSV records.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unexpected failure while importing CSV records.'
+      );
     } finally {
       setIsImporting(false);
       onImportingChange?.(false);
@@ -245,7 +255,8 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
 
   const totalCommitCount = importPlan?.totalToCommit ?? 0;
   const unlinkedWithoutFallback =
-    (assembly?.stats.contactsMissingCompany ?? 0) + (assembly?.stats.jobsMissingCompany ?? 0);
+    (assembly?.stats.contactsMissingCompany ?? 0) +
+    (assembly?.stats.jobsMissingCompany ?? 0);
 
   return (
     <>
@@ -257,7 +268,8 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
               <div className="text-sm">
                 <p className="font-semibold">CRM CSV Import Complete</p>
                 <p className="text-xs text-emerald-800 mt-0.5 font-mono-tabular">
-                  {summary.totalImported} imported · {summary.totalUpdated} updated · {summary.totalSkipped} skipped
+                  {summary.totalImported} imported · {summary.totalUpdated} updated ·{' '}
+                  {summary.totalSkipped} skipped
                 </p>
               </div>
             </div>
@@ -295,12 +307,15 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
               <div className="p-4 rounded-lg bg-blue-50 border border-blue-200 space-y-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-blue-950">
                   <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0" />
-                  <span>Auto-Created Parent Clients ({summary.autoCreatedClients.length})</span>
+                  <span>
+                    Auto-Created Parent Clients ({summary.autoCreatedClients.length})
+                  </span>
                 </div>
                 <ul className="space-y-1 text-xs text-blue-900 max-h-32 overflow-y-auto list-disc pl-5">
                   {summary.autoCreatedClients.map((notice) => (
                     <li key={notice.resolvedClientId}>
-                      <span className="font-semibold">{notice.companyName}</span> — {notice.reason}
+                      <span className="font-semibold">{notice.companyName}</span> —{' '}
+                      {notice.reason}
                     </li>
                   ))}
                 </ul>
@@ -335,12 +350,18 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
                     Parent-First CSV Import for Clients, Contacts &amp; Jobs
                   </p>
                   <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                    Upload one or multiple <span className="font-mono">.csv</span> files together. Clients are committed first, then Contacts and Jobs link automatically by <span className="font-mono">company_id</span> or <span className="font-mono">company_name</span> (with auto-created client records when missing).
+                    Upload one or multiple <span className="font-mono">.csv</span> files
+                    together. Clients are committed first, then Contacts and Jobs link
+                    automatically by <span className="font-mono">company_id</span> or{' '}
+                    <span className="font-mono">company_name</span> (with auto-created client
+                    records when missing).
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                <span className="text-[11px] font-medium text-slate-500">Sample CSV Templates:</span>
+                <span className="text-[11px] font-medium text-slate-500">
+                  Sample CSV Templates:
+                </span>
                 <button
                   type="button"
                   onClick={() => downloadSampleCrmCsv('clients')}
@@ -433,7 +454,8 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200">
               <div>
                 <p className="text-sm font-semibold text-slate-900">
-                  CSV Import Preview · {parsedFiles.length} file{parsedFiles.length === 1 ? '' : 's'} loaded
+                  CSV Import Preview · {parsedFiles.length} file
+                  {parsedFiles.length === 1 ? '' : 's'} loaded
                 </p>
                 <p className="text-xs text-slate-500 mt-0.5 font-mono-tabular">
                   Confirm each file&apos;s target collection below before committing to Firestore.
@@ -472,7 +494,6 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
               </div>
             </div>
 
-            {/* Uploaded Files + Target Role Assignment */}
             <div className="border border-slate-200 rounded-xl overflow-hidden">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
@@ -520,17 +541,18 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
               </table>
             </div>
 
-            {/* Optional Fallback Company Linker for CSVs missing a company column */}
             {unlinkedWithoutFallback > 0 && (
               <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/70 space-y-2.5">
                 <div className="flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <div className="text-xs text-amber-950 space-y-1">
                     <p className="font-semibold">
-                      {unlinkedWithoutFallback} row{unlinkedWithoutFallback === 1 ? '' : 's'} missing a company column
+                      {unlinkedWithoutFallback} row{unlinkedWithoutFallback === 1 ? '' : 's'}{' '}
+                      missing a company column
                     </p>
                     <p className="text-amber-900">
-                      Choose a fallback company below to assign unlinked Contacts or Jobs, or upload a CSV that includes <span className="font-mono">company_name</span>.
+                      Choose a fallback company below to assign unlinked Contacts or Jobs, or
+                      upload a CSV that includes <span className="font-mono">company_name</span>.
                     </p>
                   </div>
                 </div>
@@ -566,7 +588,6 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
               </div>
             )}
 
-            {/* Pre-Import Deduplication & Parent-Linking Plan */}
             {importPlan && (
               <div className="border border-slate-200 rounded-xl overflow-hidden">
                 <table className="w-full text-left border-collapse text-sm">
@@ -582,7 +603,9 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {visiblePlanCategories.map((stat) => (
                       <tr key={stat.category}>
-                        <td className="py-2.5 px-4 font-medium text-slate-900">{stat.label}</td>
+                        <td className="py-2.5 px-4 font-medium text-slate-900">
+                          {stat.label}
+                        </td>
                         <td className="py-2.5 px-4 text-right font-mono-tabular font-semibold text-slate-900">
                           {stat.incoming}
                         </td>
@@ -611,12 +634,14 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
                   </span>
                 </div>
                 <p className="text-xs text-blue-900">
-                  Contacts or jobs referencing companies not yet in your workspace will automatically create parent Client records first so nothing is orphaned.
+                  Contacts or jobs referencing companies not yet in your workspace will
+                  automatically create parent Client records first so nothing is orphaned.
                 </p>
                 <ul className="space-y-1 text-xs text-blue-900 max-h-32 overflow-y-auto list-disc pl-5">
                   {importPlan.autoCreatedClients.map((notice) => (
                     <li key={notice.resolvedClientId}>
-                      <span className="font-semibold">{notice.companyName}</span> — {notice.reason}
+                      <span className="font-semibold">{notice.companyName}</span> —{' '}
+                      {notice.reason}
                     </li>
                   ))}
                 </ul>
@@ -629,7 +654,8 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
                   <div className="flex items-center gap-2 font-semibold text-blue-950">
                     <Loader2 className="w-4 h-4 text-blue-700 animate-spin shrink-0" />
                     <span>
-                      Phase {importProgress.phaseIndex} of {importProgress.totalPhases} · {importProgress.phase}
+                      Phase {importProgress.phaseIndex} of {importProgress.totalPhases} ·{' '}
+                      {importProgress.phase}
                     </span>
                   </div>
                   <span className="font-mono-tabular font-semibold text-blue-900">
@@ -686,7 +712,6 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
                 );
               })()}
 
-            {/* Conflict Strategy */}
             {assembly?.bundle && (
               <div className="space-y-2.5">
                 <p className="text-xs font-semibold text-slate-800">
@@ -707,7 +732,8 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
                       Merge / Upsert (ID &amp; Company Name)
                     </p>
                     <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
-                      Commits Clients first, matching existing accounts by ID or normalized company name, then links Contacts and Jobs while skipping duplicates.
+                      Commits Clients first, matching existing accounts by ID or normalized
+                      company name, then links Contacts and Jobs while skipping duplicates.
                     </p>
                   </button>
 
@@ -723,7 +749,8 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
                   >
                     <p className="text-xs font-semibold text-slate-900">Create as New</p>
                     <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
-                      Creates new Client, Contact, and Job records with fresh IDs while linking children to their parent company and skipping intra-company duplicates.
+                      Creates new Client, Contact, and Job records with fresh IDs while linking
+                      children to their parent company and skipping intra-company duplicates.
                     </p>
                   </button>
                 </div>

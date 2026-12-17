@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Trash2, X } from 'lucide-react';
 import {
   createClientRecord,
@@ -10,10 +10,9 @@ import {
 import {
   JOB_STATUSES,
   type Client,
-  type ClientRelationshipType,
+  type ClientContact,
+  type ClientStatus,
   type Job,
-  type JobEmploymentType,
-  type JobPriority,
   type JobStatus,
   type JobType,
 } from '../types';
@@ -22,6 +21,7 @@ interface JobModalProps {
   ownerId: string;
   job: Job | null;
   clients: Client[];
+  contacts: ClientContact[];
   defaultClientId?: string;
   onClose: () => void;
 }
@@ -30,61 +30,72 @@ export const JobModal: React.FC<JobModalProps> = ({
   ownerId,
   job,
   clients,
+  contacts,
   defaultClientId = '',
   onClose,
 }) => {
   const initialClient =
-    clients.find((c) => c.id === (job?.clientId || defaultClientId)) || clients[0];
+    clients.find((c) => c.id === (job?.client_id || defaultClientId)) || clients[0];
 
   const [form, setForm] = useState<JobInput>(() =>
     job
       ? {
+          client_id: job.client_id,
+          hiring_manager_id: job.hiring_manager_id,
           title: job.title,
-          jobType: job.jobType || 'Live Job',
-          clientId: job.clientId,
-          clientName: job.clientName,
-          department: job.department,
+          employment_type: job.employment_type || 'Full-Time',
           location: job.location,
-          employmentType: job.employmentType,
-          compensationRange: job.compensationRange,
-          feePercentage: job.feePercentage,
+          rate_or_salary_range: job.rate_or_salary_range,
           status: job.status,
-          priority: job.priority,
           description: job.description,
-          requiredSkills: job.requiredSkills,
+          job_type: job.job_type || 'Live Job',
+          department: job.department || '',
+          fee_percentage: job.fee_percentage ?? 20,
+          priority: job.priority || 'High',
+          required_skills: job.required_skills || [],
         }
       : {
+          client_id: initialClient?.id || '',
+          hiring_manager_id: null,
           title: '',
-          jobType: initialClient?.relationshipType === 'Lead' ? 'Lead' : 'Live Job',
-          clientId: initialClient?.id || '',
-          clientName: initialClient?.companyName || '',
-          department: '',
+          employment_type: 'Full-Time',
           location: initialClient?.location || '',
-          employmentType: 'Full-Time',
-          compensationRange: '',
-          feePercentage: 20,
+          rate_or_salary_range: '',
           status: 'Open',
-          priority: 'High',
           description: '',
-          requiredSkills: [],
+          job_type: initialClient?.status === 'Lead' ? 'Lead' : 'Live Job',
+          department: '',
+          fee_percentage: 20,
+          priority: 'High',
+          required_skills: [],
         }
   );
-  const [skillsInput, setSkillsInput] = useState((job?.requiredSkills || []).join(', '));
+  const [skillsInput, setSkillsInput] = useState((job?.required_skills || []).join(', '));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Quick company creation if no clients exist yet or recruiter wants to add one inline
   const [creatingCompany, setCreatingCompany] = useState(clients.length === 0 && !job);
   const [newCompanyName, setNewCompanyName] = useState('');
-  const [newCompanyRel, setNewCompanyRel] = useState<ClientRelationshipType>('Lead');
-  const [newCompanyEmail, setNewCompanyEmail] = useState('');
+  const [newCompanyStatus, setNewCompanyStatus] = useState<ClientStatus>('Lead');
+  const [newCompanyIndustry, setNewCompanyIndustry] = useState('');
+
+  const eligibleContacts = useMemo(
+    () =>
+      contacts
+        .filter((cnt) => cnt.client_id === form.client_id)
+        .sort((a, b) => Number(b.is_primary_contact) - Number(a.is_primary_contact) || a.full_name.localeCompare(b.full_name)),
+    [contacts, form.client_id]
+  );
 
   const handleClientSelect = (clientId: string) => {
     const matched = clients.find((c) => c.id === clientId);
+    const keepManager = contacts.some(
+      (c) => c.id === form.hiring_manager_id && c.client_id === clientId
+    );
     setForm({
       ...form,
-      clientId,
-      clientName: matched?.companyName || '',
+      client_id: clientId,
+      hiring_manager_id: keepManager ? form.hiring_manager_id : null,
       location: form.location || matched?.location || '',
     });
   };
@@ -96,8 +107,7 @@ export const JobModal: React.FC<JobModalProps> = ({
       return;
     }
 
-    let resolvedClientId = form.clientId;
-    let resolvedClientName = form.clientName;
+    let resolvedClientId = form.client_id;
 
     if (creatingCompany) {
       if (!newCompanyName.trim()) {
@@ -105,7 +115,7 @@ export const JobModal: React.FC<JobModalProps> = ({
         return;
       }
     } else if (!resolvedClientId) {
-      setError('Every job must be linked to a company in your CRM.');
+      setError('Every job must reference a valid client_id.');
       return;
     }
 
@@ -114,29 +124,25 @@ export const JobModal: React.FC<JobModalProps> = ({
     try {
       if (creatingCompany) {
         resolvedClientId = await createClientRecord(ownerId, {
-          companyName: newCompanyName.trim(),
-          relationshipType: newCompanyRel,
-          pipelineStage: newCompanyRel === 'Customer' ? 'Active Client' : 'New Lead',
-          industry: '',
+          company_name: newCompanyName.trim(),
+          company_type: '',
+          reg_number: '',
+          industry: newCompanyIndustry.trim(),
+          about_us: '',
           website: '',
+          status: newCompanyStatus,
           location: form.location || '',
-          primaryContactName: '',
-          primaryContactTitle: '',
-          primaryContactEmail: newCompanyEmail.trim(),
-          primaryContactPhone: '',
-          estimatedDealValue: 0,
-          feeTerms: `${form.feePercentage}%`,
-          nextFollowUp: '',
-          notes: '',
+          estimated_deal_value: 0,
+          fee_terms: `${form.fee_percentage ?? 20}%`,
+          next_follow_up: '',
         });
-        resolvedClientName = newCompanyName.trim();
       }
 
       const payload: JobInput = {
         ...form,
-        clientId: resolvedClientId,
-        clientName: resolvedClientName,
-        requiredSkills: skillsInput.split(',').map((s) => s.trim()).filter(Boolean),
+        client_id: resolvedClientId,
+        hiring_manager_id: creatingCompany ? null : form.hiring_manager_id || null,
+        required_skills: skillsInput.split(',').map((s) => s.trim()).filter(Boolean),
       };
       if (job) {
         await updateJobRecord(ownerId, job.id, payload);
@@ -155,7 +161,7 @@ export const JobModal: React.FC<JobModalProps> = ({
     if (!job) return;
     setSaving(true);
     try {
-      await deleteJobRecord(job.id);
+      await deleteJobRecord(ownerId, job.id);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete requisition.');
@@ -175,7 +181,7 @@ export const JobModal: React.FC<JobModalProps> = ({
               {job ? `Edit ${job.title}` : 'New Job Requisition'}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Every job is linked to a CRM company and flagged as a Live Job or Lead.
+              Enforces referential integrity via client_id and optional hiring_manager_id.
             </p>
           </div>
           <button
@@ -189,7 +195,6 @@ export const JobModal: React.FC<JobModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 space-y-4">
-          {/* Job Type Flag: Live Job vs Lead */}
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
               Job Classification *
@@ -199,9 +204,9 @@ export const JobModal: React.FC<JobModalProps> = ({
                 <button
                   key={jt}
                   type="button"
-                  onClick={() => setForm({ ...form, jobType: jt })}
+                  onClick={() => setForm({ ...form, job_type: jt })}
                   className={`py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    form.jobType === jt
+                    form.job_type === jt
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
@@ -227,10 +232,10 @@ export const JobModal: React.FC<JobModalProps> = ({
               />
             </div>
 
-            <div className="sm:col-span-2 space-y-2 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="sm:col-span-2 space-y-3 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
               <div className="flex items-center justify-between gap-2">
                 <label className="block text-xs font-medium text-slate-700">
-                  Linked Company (Required) *
+                  Client Company (client_id FK) *
                 </label>
                 {clients.length > 0 && (
                   <button
@@ -238,7 +243,7 @@ export const JobModal: React.FC<JobModalProps> = ({
                     onClick={() => setCreatingCompany(!creatingCompany)}
                     className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
                   >
-                    {creatingCompany ? 'Select existing company' : '+ Quick-add new company'}
+                    {creatingCompany ? 'Select existing client' : '+ Quick-add new client'}
                   </button>
                 )}
               </div>
@@ -253,35 +258,59 @@ export const JobModal: React.FC<JobModalProps> = ({
                     className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
                   />
                   <select
-                    value={newCompanyRel}
-                    onChange={(e) => setNewCompanyRel(e.target.value as ClientRelationshipType)}
+                    value={newCompanyStatus}
+                    onChange={(e) => setNewCompanyStatus(e.target.value as ClientStatus)}
                     className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
                   >
-                    <option value="Lead">Lead (Prospect)</option>
-                    <option value="Customer">Customer (Active)</option>
+                    <option value="Lead">Lead</option>
+                    <option value="Active">Active</option>
+                    <option value="Inactive">Inactive</option>
                   </select>
                   <input
-                    type="email"
-                    placeholder="Contact Email (optional)"
-                    value={newCompanyEmail}
-                    onChange={(e) => setNewCompanyEmail(e.target.value)}
+                    type="text"
+                    placeholder="Industry (optional)"
+                    value={newCompanyIndustry}
+                    onChange={(e) => setNewCompanyIndustry(e.target.value)}
                     className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
                   />
                 </div>
               ) : (
-                <select
-                  required
-                  value={form.clientId}
-                  onChange={(e) => handleClientSelect(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
-                >
-                  <option value="">Select linked company...</option>
-                  {clients.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.companyName} ({c.relationshipType} · {c.pipelineStage})
-                    </option>
-                  ))}
-                </select>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <select
+                      required
+                      value={form.client_id}
+                      onChange={(e) => handleClientSelect(e.target.value)}
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
+                    >
+                      <option value="">Select client...</option>
+                      {clients.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.company_name} ({c.status})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <select
+                      value={form.hiring_manager_id || ''}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          hiring_manager_id: e.target.value ? e.target.value : null,
+                        })
+                      }
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
+                    >
+                      <option value="">Hiring Manager: None (null)</option>
+                      {eligibleContacts.map((cnt) => (
+                        <option key={cnt.id} value={cnt.id}>
+                          {cnt.full_name} {cnt.job_title ? `(${cnt.job_title})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
               )}
             </div>
 
@@ -289,7 +318,7 @@ export const JobModal: React.FC<JobModalProps> = ({
               <label className="block text-xs font-medium text-slate-700 mb-1">Department</label>
               <input
                 type="text"
-                value={form.department}
+                value={form.department || ''}
                 onChange={(e) => setForm({ ...form, department: e.target.value })}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
               />
@@ -306,10 +335,10 @@ export const JobModal: React.FC<JobModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Engagement Type</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Employment Type</label>
               <select
-                value={form.employmentType}
-                onChange={(e) => setForm({ ...form, employmentType: e.target.value as JobEmploymentType })}
+                value={form.employment_type}
+                onChange={(e) => setForm({ ...form, employment_type: e.target.value })}
                 className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
               >
                 <option value="Full-Time">Full-Time</option>
@@ -320,12 +349,12 @@ export const JobModal: React.FC<JobModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Compensation Range</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Rate / Salary Range</label>
               <input
                 type="text"
                 placeholder="e.g. R 85,000 – R 110,000 / month"
-                value={form.compensationRange}
-                onChange={(e) => setForm({ ...form, compensationRange: e.target.value })}
+                value={form.rate_or_salary_range}
+                onChange={(e) => setForm({ ...form, rate_or_salary_range: e.target.value })}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
               />
             </div>
@@ -336,8 +365,8 @@ export const JobModal: React.FC<JobModalProps> = ({
                 type="number"
                 min={0}
                 max={100}
-                value={form.feePercentage}
-                onChange={(e) => setForm({ ...form, feePercentage: Number(e.target.value) || 0 })}
+                value={form.fee_percentage ?? 20}
+                onChange={(e) => setForm({ ...form, fee_percentage: Number(e.target.value) || 0 })}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-tabular"
               />
             </div>
@@ -360,8 +389,10 @@ export const JobModal: React.FC<JobModalProps> = ({
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Priority</label>
               <select
-                value={form.priority}
-                onChange={(e) => setForm({ ...form, priority: e.target.value as JobPriority })}
+                value={form.priority || 'High'}
+                onChange={(e) =>
+                  setForm({ ...form, priority: e.target.value as 'Normal' | 'High' | 'Urgent' })
+                }
                 className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
               >
                 <option value="Urgent">Urgent</option>
@@ -372,7 +403,7 @@ export const JobModal: React.FC<JobModalProps> = ({
 
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Required Skills (comma-separated — used for Database Matches)
+                Required Skills (comma-separated)
               </label>
               <input
                 type="text"
@@ -384,7 +415,7 @@ export const JobModal: React.FC<JobModalProps> = ({
             </div>
 
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-slate-700 mb-1">Role Brief & Search Criteria</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Role Description</label>
               <textarea
                 rows={3}
                 value={form.description}
@@ -424,7 +455,7 @@ export const JobModal: React.FC<JobModalProps> = ({
               disabled={saving}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
             >
-              {saving ? 'Saving...' : job ? 'Save Requisition' : 'Create Requisition'}
+              {saving ? 'Saving...' : job ? 'Save Job' : 'Create Job'}
             </button>
           </div>
         </div>

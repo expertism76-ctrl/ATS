@@ -3,15 +3,16 @@ import type {
   CandidateAttachment,
   CandidateAttachmentLabel,
   CandidateDocRef,
-  CandidateType,
+  CandidateExperience,
+  CandidateQualificationType,
 } from '../types';
 
 export type QualificationStepKey =
-  | 'original_cv'
-  | 'qna'
-  | 'id_doc'
-  | 'formatted_resume'
-  | 'candidate_summary';
+  | 'cv_attachment'
+  | 'id_or_passport'
+  | 'personal_and_comp'
+  | 'work_history'
+  | 'documents_ready';
 
 export interface QualificationStepStatus {
   key: QualificationStepKey;
@@ -21,216 +22,191 @@ export interface QualificationStepStatus {
   missingDetails: string[];
 }
 
-export interface CandidateQualificationEvaluation {
-  steps: QualificationStepStatus[];
+export interface CandidateQualificationResult {
+  allQualified: boolean;
+  candidateType: CandidateQualificationType;
   completedCount: number;
   totalCount: number;
-  allQualified: boolean;
-  candidateType: CandidateType;
+  steps: QualificationStepStatus[];
   missingSummaryText: string;
 }
 
-export const SUBMISSION_LOCK_TOOLTIP =
-  'All 5 qualification requirements (Original CV, QnA, ID, Formatted Resume, Candidate Summary) must be completed before submitting to a client or lead.';
-
-export type CandidateQualifiableInput = Partial<
-  Pick<
-    Candidate,
-    | 'fullName'
-    | 'currentTitle'
-    | 'email'
-    | 'whatsappPhone'
-    | 'suburb'
-    | 'city'
-    | 'state'
-    | 'location'
-    | 'citizenship'
-    | 'idNumber'
-    | 'passportNumber'
-    | 'noticePeriod'
-    | 'currentSalary'
-    | 'salaryFrequency'
-    | 'yearsExperience'
-    | 'summary'
-    | 'skills'
-    | 'workHistory'
-    | 'sourceFileName'
-    | 'cvParsed'
-    | 'formattedResumeGenerated'
-    | 'candidateSummaryGenerated'
-    | 'attachments'
-    | 'formattedResumeDoc'
-    | 'candidateSummaryDoc'
-  >
->;
+export type CandidateQualifiableInput = Partial<Candidate> & {
+  attachments?: CandidateAttachment[];
+  formatted_resume_doc?: CandidateDocRef;
+  candidate_summary_doc?: CandidateDocRef;
+  workHistoryCount?: number;
+};
 
 function hasText(val: unknown): boolean {
   return typeof val === 'string' && val.trim().length > 0;
 }
 
-function hasAttachmentWithLabel(
+function hasAttachmentLabel(
   attachments: CandidateAttachment[] | undefined,
-  labels: CandidateAttachmentLabel[]
+  label: CandidateAttachmentLabel
 ): boolean {
   if (!Array.isArray(attachments)) return false;
-  return attachments.some((att) => labels.includes(att.label) && hasText(att.fileName));
+  return attachments.some((att) => att && att.label === label && hasText(att.fileName));
 }
 
+export const SUBMISSION_LOCK_TOOLTIP =
+  'Complete all 5 qualification steps to unlock submissions (CV parsed/attached, ID or Passport, contact & comp details, experience history, and Formatted CV + Candidate Summary).';
+
 export function evaluateCandidateQualification(
-  candidate: CandidateQualifiableInput
-): CandidateQualificationEvaluation {
+  candidate: CandidateQualifiableInput,
+  experienceEntriesOrCount?: CandidateExperience[] | number
+): CandidateQualificationResult {
   const attachments = Array.isArray(candidate.attachments) ? candidate.attachments : [];
 
-  // 1. Original CV: CV uploaded or parsed AND attachment labeled "Original CV"
-  const hasParsedOrUploadedCv = Boolean(candidate.cvParsed || hasText(candidate.sourceFileName));
-  const hasOriginalCvAttachment = hasAttachmentWithLabel(attachments, ['Original CV']);
-  const originalCvMissing: string[] = [];
-  if (!hasParsedOrUploadedCv) {
-    originalCvMissing.push('Upload or parse a CV');
-  }
-  if (!hasOriginalCvAttachment) {
-    originalCvMissing.push('Attach a file labeled "Original CV"');
-  }
-  const originalCvPassed = hasParsedOrUploadedCv && hasOriginalCvAttachment;
+  // 1. Original CV uploaded / parsed OR labeled attachment
+  const hasOriginalCvAtt = hasAttachmentLabel(attachments, 'Original CV');
+  const cvPassed =
+    Boolean(candidate.cv_parsed) ||
+    hasOriginalCvAtt ||
+    hasText(candidate.source_file_name);
 
-  // 2. QnA: All required profile/QnA fields populated
-  const missingQna: string[] = [];
-  if (!hasText(candidate.fullName) || candidate.fullName?.trim() === 'Unnamed Candidate') {
-    missingQna.push('Full Name');
-  }
-  if (!hasText(candidate.currentTitle)) missingQna.push('Current Job Title');
-  if (!hasText(candidate.email)) missingQna.push('Email Address');
-  if (!hasText(candidate.whatsappPhone)) missingQna.push('WhatsApp / Mobile Phone');
-  if (!hasText(candidate.location) && !hasText(candidate.city) && !hasText(candidate.suburb) && !hasText(candidate.state)) {
-    missingQna.push('Location (Suburb/City/State)');
-  }
-  if (!hasText(candidate.citizenship)) missingQna.push('Citizenship');
-  if (!hasText(candidate.noticePeriod)) missingQna.push('Notice Period');
-  if (!(Number(candidate.currentSalary) > 0) || !hasText(candidate.salaryFrequency)) {
-    missingQna.push('Current Salary & Frequency');
-  }
-  if (!(Number(candidate.yearsExperience) > 0)) missingQna.push('Years Experience');
-  if (!hasText(candidate.summary)) missingQna.push('Executive Summary');
-  if (!Array.isArray(candidate.skills) || candidate.skills.filter((s) => hasText(s)).length === 0) {
-    missingQna.push('Skills');
-  }
-  if (!Array.isArray(candidate.workHistory) || candidate.workHistory.length === 0) {
-    missingQna.push('Work History');
-  }
-  const qnaPassed = missingQna.length === 0;
+  // 2. ID or Passport compliance (number field OR labeled attachment)
+  const isNonSouthAfrican =
+    hasText(candidate.citizenship) &&
+    !String(candidate.citizenship).toLowerCase().includes('south africa');
+  const hasIdAtt = hasAttachmentLabel(attachments, 'ID');
+  const hasPassportAtt = hasAttachmentLabel(attachments, 'Passport');
+  const hasIdNumber = hasText(candidate.id_number);
+  const hasPassportNumber = hasText(candidate.passport_number);
+  const idOrPassportPassed = isNonSouthAfrican
+    ? hasPassportNumber || hasPassportAtt
+    : hasIdNumber || hasPassportNumber || hasIdAtt || hasPassportAtt;
 
-  // 3. ID: ID or Passport field contains data AND attachment labeled "ID" or "Passport"
-  const hasIdValue = hasText(candidate.idNumber) || hasText(candidate.passportNumber);
-  const hasIdAttachment = hasAttachmentWithLabel(attachments, ['ID', 'Passport']);
-  const idMissing: string[] = [];
-  if (!hasIdValue) {
-    idMissing.push('Populate ID Number or Passport Number');
+  const idMissingDetails: string[] = [];
+  if (!idOrPassportPassed) {
+    idMissingDetails.push(
+      isNonSouthAfrican
+        ? 'Add Passport number or Passport attachment for non-SA citizen'
+        : 'Add SA ID / Passport number or labeled ID/Passport attachment'
+    );
   }
-  if (!hasIdAttachment) {
-    idMissing.push('Upload attachment labeled "ID" or "Passport"');
-  }
-  const idPassed = hasIdValue && hasIdAttachment;
 
-  // 4. Formatted Resume: System generated formatted resume from DB record AND attachment labeled "Formatted CV"
-  const hasGeneratedResume = Boolean(candidate.formattedResumeGenerated);
-  const hasFormattedCvAttachment = hasAttachmentWithLabel(attachments, ['Formatted CV']);
-  const formattedResumeMissing: string[] = [];
-  if (!hasGeneratedResume) {
-    formattedResumeMissing.push('Generate Formatted Resume from candidate DB record');
+  // 3. Personal, Contact & Compensation info (name, email, phone, location, notice, salary)
+  const personalMissing: string[] = [];
+  if (!hasText(candidate.full_name)) personalMissing.push('Full Name');
+  if (!hasText(candidate.email)) personalMissing.push('Email');
+  if (!hasText(candidate.mobile) && !hasText(candidate.phone)) personalMissing.push('Phone / Mobile');
+  if (!hasText(candidate.city) && !hasText(candidate.current_location)) {
+    personalMissing.push('City / Location');
   }
-  if (!hasFormattedCvAttachment) {
-    formattedResumeMissing.push('Save attachment labeled "Formatted CV"');
+  if (!hasText(candidate.notice_period)) personalMissing.push('Notice Period');
+  const hasSalary =
+    typeof candidate.current_salary === 'number' &&
+    Number.isFinite(candidate.current_salary) &&
+    candidate.current_salary > 0;
+  const hasExpectedSalary =
+    typeof candidate.expected_salary === 'number' &&
+    Number.isFinite(candidate.expected_salary) &&
+    candidate.expected_salary > 0;
+  const hasRate =
+    typeof candidate.current_rate === 'number' &&
+    Number.isFinite(candidate.current_rate) &&
+    candidate.current_rate > 0;
+  if (!hasSalary && !hasExpectedSalary && !hasRate) {
+    personalMissing.push('Current Salary or Rate');
   }
-  const formattedResumePassed = hasGeneratedResume && hasFormattedCvAttachment;
+  const personalPassed = personalMissing.length === 0;
 
-  // 5. Candidate Summary: System generated candidate summary using template AND attachment labeled "Candidate Summary"
-  const hasGeneratedSummary = Boolean(candidate.candidateSummaryGenerated);
-  const hasSummaryAttachment = hasAttachmentWithLabel(attachments, ['Candidate Summary']);
-  const candidateSummaryMissing: string[] = [];
-  if (!hasGeneratedSummary) {
-    candidateSummaryMissing.push('Generate Candidate Summary using template');
+  // 4. Experience history / skills in normalized `candidate_experience` table (or count fallback)
+  const expCount =
+    typeof experienceEntriesOrCount === 'number'
+      ? experienceEntriesOrCount
+      : Array.isArray(experienceEntriesOrCount)
+        ? experienceEntriesOrCount.length
+        : typeof candidate.workHistoryCount === 'number'
+          ? candidate.workHistoryCount
+          : 0;
+  const skills = Array.isArray(candidate.skill_set) ? candidate.skill_set : [];
+  const workHistoryMissing: string[] = [];
+  if (expCount === 0 && !hasText(candidate.current_job_title) && !hasText(candidate.current_employer)) {
+    workHistoryMissing.push('At least 1 candidate_experience entry');
   }
-  if (!hasSummaryAttachment) {
-    candidateSummaryMissing.push('Save attachment labeled "Candidate Summary"');
+  if (skills.length === 0 && !hasText(candidate.top_technical_skills)) {
+    workHistoryMissing.push('At least 1 skill');
   }
-  const candidateSummaryPassed = hasGeneratedSummary && hasSummaryAttachment;
+  const workHistoryPassed = workHistoryMissing.length === 0;
+
+  // 5. Formatted CV AND Candidate Summary generated or attached
+  const hasFormattedCv =
+    Boolean(candidate.formatted_resume_generated) ||
+    hasText(candidate.formatted_resume_doc?.fileName) ||
+    hasAttachmentLabel(attachments, 'Formatted CV');
+  const hasCandidateSummary =
+    Boolean(candidate.candidate_summary_generated) ||
+    hasText(candidate.candidate_summary_doc?.fileName) ||
+    hasAttachmentLabel(attachments, 'Candidate Summary');
+  const docsMissing: string[] = [];
+  if (!hasFormattedCv) docsMissing.push('Formatted CV');
+  if (!hasCandidateSummary) docsMissing.push('Candidate Summary');
+  const docsPassed = docsMissing.length === 0;
 
   const steps: QualificationStepStatus[] = [
     {
-      key: 'original_cv',
+      key: 'cv_attachment',
       label: 'Original CV',
-      passed: originalCvPassed,
-      summary: originalCvPassed
-        ? 'CV uploaded/parsed and "Original CV" attachment saved'
-        : originalCvMissing.join(' · '),
-      missingDetails: originalCvMissing,
+      passed: cvPassed,
+      summary: cvPassed ? 'Original CV parsed or attached' : 'Upload or parse Original CV',
+      missingDetails: cvPassed ? [] : ['Original CV file or parsed flag'],
     },
     {
-      key: 'qna',
-      label: 'QnA',
-      passed: qnaPassed,
-      summary: qnaPassed
-        ? 'All 12 required profile/QnA fields populated'
-        : `Missing ${missingQna.length} field${missingQna.length === 1 ? '' : 's'}: ${missingQna.join(', ')}`,
-      missingDetails: missingQna,
+      key: 'id_or_passport',
+      label: isNonSouthAfrican ? 'Passport' : 'ID / Passport',
+      passed: idOrPassportPassed,
+      summary: idOrPassportPassed
+        ? 'Identity compliance recorded'
+        : idMissingDetails[0] || 'ID or Passport required',
+      missingDetails: idMissingDetails,
     },
     {
-      key: 'id_doc',
-      label: 'ID',
-      passed: idPassed,
-      summary: idPassed
-        ? 'ID/Passport number populated and attachment verified'
-        : idMissing.join(' · '),
-      missingDetails: idMissing,
+      key: 'personal_and_comp',
+      label: 'Profile & Comp',
+      passed: personalPassed,
+      summary: personalPassed
+        ? 'Contact, notice & salary verified'
+        : `Missing: ${personalMissing.join(', ')}`,
+      missingDetails: personalMissing,
     },
     {
-      key: 'formatted_resume',
-      label: 'Formatted Resume',
-      passed: formattedResumePassed,
-      summary: formattedResumePassed
-        ? 'System-generated Formatted Resume and "Formatted CV" attachment saved'
-        : formattedResumeMissing.join(' · '),
-      missingDetails: formattedResumeMissing,
+      key: 'work_history',
+      label: 'Experience',
+      passed: workHistoryPassed,
+      summary: workHistoryPassed
+        ? `${expCount || 1} experience record(s) · ${skills.length || 1} skills`
+        : `Missing: ${workHistoryMissing.join(', ')}`,
+      missingDetails: workHistoryMissing,
     },
     {
-      key: 'candidate_summary',
-      label: 'Candidate Summary',
-      passed: candidateSummaryPassed,
-      summary: candidateSummaryPassed
-        ? 'Template-generated Candidate Summary and "Candidate Summary" attachment saved'
-        : candidateSummaryMissing.join(' · '),
-      missingDetails: candidateSummaryMissing,
+      key: 'documents_ready',
+      label: 'Formatted Docs',
+      passed: docsPassed,
+      summary: docsPassed
+        ? 'Formatted CV & Candidate Summary ready'
+        : `Missing: ${docsMissing.join(' & ')}`,
+      missingDetails: docsMissing,
     },
   ];
 
   const completedCount = steps.filter((s) => s.passed).length;
   const allQualified = completedCount === steps.length;
-  const incompleteLabels = steps.filter((s) => !s.passed).map((s) => s.label);
+  const missingSteps = steps.filter((s) => !s.passed);
+  const missingSummaryText = allQualified
+    ? 'All 5 qualification checks complete. Candidate is Qualified for client submission.'
+    : `Unqualified (${completedCount}/5): ${missingSteps
+        .map((s) => `${s.label} — ${s.missingDetails.join(', ')}`)
+        .join(' | ')}`;
 
   return {
-    steps,
-    completedCount,
-    totalCount: steps.length,
     allQualified,
     candidateType: allQualified ? 'Qualified' : 'Unqualified',
-    missingSummaryText: allQualified
-      ? 'All 5 qualification requirements completed.'
-      : `Incomplete (${completedCount}/5): ${incompleteLabels.join(', ')}`,
-  };
-}
-
-/**
- * Keeps the dedicated PDF slot reference synced when an attachment labeled
- * "Formatted CV" or "Candidate Summary" is added or removed.
- */
-export function attachmentToDocRef(att: CandidateAttachment | undefined): CandidateDocRef {
-  if (!att || !att.fileName) {
-    return { fileName: '', url: '', sizeBytes: 0, uploadedAt: '' };
-  }
-  return {
-    fileName: att.fileName,
-    url: att.url,
-    sizeBytes: att.sizeBytes,
-    uploadedAt: att.uploadedAt,
+    completedCount,
+    totalCount: steps.length,
+    steps,
+    missingSummaryText,
   };
 }

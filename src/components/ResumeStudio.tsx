@@ -27,19 +27,27 @@ import {
   DEFAULT_DOCUMENT_TEMPLATES,
   deleteDocumentTemplate,
   ensureDefaultDocumentTemplates,
+  fetchCandidateEducation,
+  fetchCandidateExperience,
+  fetchNotesByEntity,
   logActivity,
   updateCandidateAttachmentsAndFlags,
   updateCandidateDocumentSlot,
+  updateCandidateExperienceRecord,
   updateCandidateRecord,
   updateDocumentTemplate,
   type DocumentTemplateInput,
 } from '../services/firestoreService';
 import {
   DOCUMENT_SECTION_IDS,
+  type Application,
   type Candidate,
   type CandidateAttachment,
   type CandidateDocRef,
   type CandidateDocumentSlot,
+  type CandidateEducation,
+  type CandidateExperience,
+  type Client,
   type DocumentDensity,
   type DocumentFontFamily,
   type DocumentHeaderAlignment,
@@ -49,6 +57,7 @@ import {
   type DocumentSkillsLayout,
   type DocumentTemplate,
   type Job,
+  type Note,
 } from '../types';
 import { QualificationChecklistBanner } from './QualificationChecklistBanner';
 
@@ -56,6 +65,8 @@ interface ResumeStudioProps {
   ownerId: string;
   candidates: Candidate[];
   jobs: Job[];
+  clients?: Client[];
+  applications?: Application[];
   documentTemplates: DocumentTemplate[];
   selectedCandidateId: string;
   initialDocType?: CandidateDocumentSlot;
@@ -88,6 +99,20 @@ function formatRandSalary(amount: number, freq: string): string {
   return freq ? `${r} ${freq}` : r;
 }
 
+function formatWorkPeriod(w: CandidateExperience): string {
+  if (w.start_date && (w.is_current || w.end_date)) {
+    return `${w.start_date} – ${w.is_current ? 'Present' : w.end_date}`;
+  }
+  return w.start_date || w.end_date || '';
+}
+
+function formatEducationYear(e: CandidateEducation): string {
+  if (e.start_date && (e.currently_pursuing || e.end_date)) {
+    return `${e.start_date} – ${e.currently_pursuing ? 'Present' : e.end_date}`;
+  }
+  return e.end_date || e.start_date || (e.currently_pursuing ? 'In Progress' : '');
+}
+
 function hexWithAlpha(hex: string, alphaHex: string): string {
   return /^#[0-9A-Fa-f]{6}$/.test(hex) ? `${hex}${alphaHex}` : '#EFF6FF';
 }
@@ -104,6 +129,8 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
   ownerId,
   candidates,
   jobs,
+  clients = [],
+  applications = [],
   documentTemplates,
   selectedCandidateId,
   initialDocType = 'formatted_resume',
@@ -127,6 +154,12 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [seedingPresets, setSeedingPresets] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Normalized relational child records for selected candidate
+  const [expRows, setExpRows] = useState<CandidateExperience[]>([]);
+  const [eduRows, setEduRows] = useState<CandidateEducation[]>([]);
+  const [candNotes, setCandNotes] = useState<Note[]>([]);
+  const [loadingRelations, setLoadingRelations] = useState(false);
 
   // Candidate-specific working content overrides
   const [targetRole, setTargetRole] = useState('');
@@ -191,27 +224,67 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
   const docType = design.documentType;
   const isSummaryMode = docType === 'candidate_summary';
 
-  // Sync candidate working copy whenever candidate or documentType switches
+  // Load normalized child tables (candidate_experience, candidate_education, notes) for selected candidate
+  useEffect(() => {
+    if (!candidate) {
+      setExpRows([]);
+      setEduRows([]);
+      setCandNotes([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingRelations(true);
+    Promise.all([
+      fetchCandidateExperience(ownerId, candidate.id),
+      fetchCandidateEducation(ownerId, candidate.id),
+      fetchNotesByEntity(ownerId, 'candidate_id', candidate.id),
+    ])
+      .then(([exps, edus, notes]) => {
+        if (cancelled) return;
+        setExpRows(exps);
+        setEduRows(edus);
+        setCandNotes(notes);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setExpRows([]);
+        setEduRows([]);
+        setCandNotes([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingRelations(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [ownerId, candidate?.id]);
+
+  // Sync candidate working copy whenever candidate, docType, or loaded work history changes
   useEffect(() => {
     if (!candidate) return;
-    setCustomTagline(candidate.currentTitle || '');
+    setCustomTagline(candidate.current_job_title || '');
     if (isSummaryMode) {
-      setWorkingIntro(candidate.speculativePitch || candidate.summary || '');
-      setWorkingWorkTexts(
-        candidate.workHistory.map((w) => w.anonymizedSummary || w.highlights || '')
-      );
+      setWorkingIntro(candidate.speculative_pitch || candidate.candidate_summary || '');
+      setWorkingWorkTexts(expRows.map((w) => w.anonymized_summary || w.summary || ''));
     } else {
-      setWorkingIntro(candidate.summary || '');
-      setWorkingWorkTexts(candidate.workHistory.map((w) => w.highlights || ''));
+      setWorkingIntro(candidate.candidate_summary || '');
+      setWorkingWorkTexts(expRows.map((w) => w.summary || ''));
     }
     setHasEdits(false);
     setError(null);
     setStatusMessage(null);
 
-    const linkedJob = jobs.find((j) => j.id === candidate.assignedJobId);
+    const latestApp = applications.find((a) => a.candidate_id === candidate.id);
+    const linkedJob = latestApp ? jobs.find((j) => j.id === latestApp.job_id) : undefined;
+    const linkedClient = linkedJob
+      ? clients.find((c) => c.id === linkedJob.client_id)
+      : latestApp?.client_id
+        ? clients.find((c) => c.id === latestApp.client_id)
+        : undefined;
     setTargetRole(linkedJob?.title || '');
-    setTargetCompany(linkedJob?.clientName || candidate.assignedClientName || '');
-  }, [candidate?.id, docType]);
+    setTargetCompany(linkedClient?.company_name || '');
+  }, [candidate?.id, docType, expRows]);
 
   const updateDesign = <K extends keyof DocumentTemplateInput>(
     key: K,
@@ -222,7 +295,6 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
   };
 
   const handleSwitchDocumentType = (nextType: CandidateDocumentSlot) => {
-    // If another saved/default template matches this document type, offer seamless switching
     const matchingSaved =
       documentTemplates.find((t) => t.documentType === nextType && t.isDefault) ||
       documentTemplates.find((t) => t.documentType === nextType);
@@ -239,7 +311,6 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
         return;
       }
     }
-    // Otherwise update current template's documentType & smart privacy defaults
     setDesign((prev) => ({
       ...prev,
       documentType: nextType,
@@ -400,7 +471,7 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
     setError(null);
     try {
       await ensureDefaultDocumentTemplates(ownerId);
-      setStatusMessage('Saved 4 starter agency document templates to your library.');
+      setStatusMessage('Saved starter agency document templates to your library.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save starter templates.');
     } finally {
@@ -424,14 +495,15 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
     );
   }
 
-  const refCode = candidate.candidateNumber || `EXP-${candidate.id.slice(-6).toUpperCase()}`;
-  const displayName = isSummaryMode ? `Candidate Reference ${refCode}` : candidate.fullName;
+  const refCode = candidate.legacy_code || `EXP-${candidate.id.slice(-6).toUpperCase()}`;
+  const displayName = isSummaryMode ? `Candidate Reference ${refCode}` : candidate.full_name;
   const anonymizedWork = isSummaryMode || design.useAnonymizedWorkHistory;
 
   const locationDisplay = isSummaryMode
-    ? [candidate.city, candidate.state].filter(Boolean).join(', ') || candidate.location
-    : [candidate.suburb, candidate.city, candidate.state].filter(Boolean).join(', ') ||
-      candidate.location;
+    ? [candidate.city, candidate.state_province].filter(Boolean).join(', ') ||
+      candidate.current_location
+    : [candidate.street, candidate.city, candidate.state_province].filter(Boolean).join(', ') ||
+      candidate.current_location;
 
   const contactItems =
     isSummaryMode || !design.includeContactDetails
@@ -444,30 +516,77 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
       : [
           design.includeLocation ? locationDisplay : '',
           candidate.email,
-          candidate.whatsappPhone ? `WhatsApp: ${candidate.whatsappPhone}` : '',
-          candidate.secondPhone ? `Alt: ${candidate.secondPhone}` : '',
-          candidate.linkedinUrl,
-          candidate.githubUrl,
-          candidate.portfolioUrl,
+          candidate.mobile ? `Mobile: ${candidate.mobile}` : '',
+          candidate.phone ? `Alt: ${candidate.phone}` : '',
+          candidate.linkedin_url,
+          candidate.sharepoint_url,
         ].filter(Boolean);
 
   const currentSlotRef =
     docType === 'candidate_summary'
-      ? candidate.candidateSummaryDoc
-      : candidate.formattedResumeDoc;
+      ? candidate.candidate_summary_doc
+      : candidate.formatted_resume_doc;
+
+  const recruiterNotesCombined = useMemo(
+    () =>
+      candNotes
+        .map((n) => (n.note_type && n.note_type !== 'General' ? `[${n.note_type}] ${n.content}` : n.content))
+        .filter(Boolean)
+        .join('\n\n'),
+    [candNotes]
+  );
+
+  const desiredCompDisplay =
+    candidate.expected_salary > 0
+      ? formatRandSalary(candidate.expected_salary, candidate.salary_frequency || '')
+      : '';
 
   const buildPayloadCandidate = () => ({
-    ...candidate,
-    currentTitle: customTagline || candidate.currentTitle,
-    summary: isSummaryMode ? candidate.summary : workingIntro,
-    speculativePitch: isSummaryMode ? workingIntro : candidate.speculativePitch,
-    workHistory: candidate.workHistory.map((w, idx) => ({
-      ...w,
-      highlights: anonymizedWork ? w.highlights : workingWorkTexts[idx] ?? w.highlights,
+    candidateNumber: refCode,
+    fullName: candidate.full_name,
+    currentTitle: customTagline || candidate.current_job_title,
+    email: candidate.email,
+    whatsappPhone: candidate.mobile,
+    secondPhone: candidate.phone,
+    linkedinUrl: candidate.linkedin_url,
+    githubUrl: '',
+    portfolioUrl: candidate.sharepoint_url,
+    suburb: candidate.street,
+    city: candidate.city,
+    state: candidate.state_province,
+    location: candidate.current_location,
+    citizenship: candidate.citizenship,
+    passportNumber: candidate.passport_number,
+    idNumber: candidate.id_number,
+    dateOfBirth: candidate.date_of_birth,
+    noticePeriod: candidate.notice_period,
+    currentSalary: candidate.current_salary,
+    salaryFrequency: candidate.salary_frequency || '',
+    desiredCompensation: desiredCompDisplay,
+    yearsExperience: candidate.experience_years,
+    summary: isSummaryMode ? candidate.candidate_summary : workingIntro,
+    speculativePitch: isSummaryMode ? workingIntro : candidate.speculative_pitch || '',
+    skills: candidate.skill_set,
+    workHistory: expRows.map((w, idx) => ({
+      company: w.company,
+      role: w.job_title,
+      period: formatWorkPeriod(w),
+      industry: w.industry || '',
+      highlights: anonymizedWork ? w.summary : workingWorkTexts[idx] ?? w.summary,
       anonymizedSummary: anonymizedWork
-        ? workingWorkTexts[idx] ?? w.anonymizedSummary
-        : w.anonymizedSummary,
+        ? workingWorkTexts[idx] ?? w.anonymized_summary ?? w.summary
+        : w.anonymized_summary ?? w.summary,
     })),
+    education: eduRows.map((e) => ({
+      institution: e.institution,
+      degree: e.major && !e.degree.toLowerCase().includes(e.major.toLowerCase())
+        ? `${e.degree}${e.degree ? ' · ' : ''}${e.major}`
+        : e.degree || e.major || 'Qualification',
+      year: formatEducationYear(e),
+    })),
+    certifications: candidate.certifications,
+    languages: candidate.languages || [],
+    recruiterNotes: recruiterNotesCombined,
   });
 
   const buildCustomizationPayload = () => ({
@@ -528,7 +647,7 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
       if (data.summary) setWorkingIntro(data.summary);
       if (Array.isArray(data.polishedHighlights)) {
         setWorkingWorkTexts(
-          candidate.workHistory.map((w, i) => data.polishedHighlights?.[i] ?? w.highlights)
+          expRows.map((w, i) => data.polishedHighlights?.[i] ?? w.summary)
         );
       }
       setHasEdits(true);
@@ -545,14 +664,14 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
   };
 
   const handleRevertEdits = () => {
-    setCustomTagline(candidate.currentTitle || '');
+    setCustomTagline(candidate.current_job_title || '');
     setWorkingIntro(
-      isSummaryMode ? candidate.speculativePitch || candidate.summary : candidate.summary
+      isSummaryMode
+        ? candidate.speculative_pitch || candidate.candidate_summary
+        : candidate.candidate_summary
     );
     setWorkingWorkTexts(
-      candidate.workHistory.map((w) =>
-        isSummaryMode ? w.anonymizedSummary || w.highlights : w.highlights
-      )
+      expRows.map((w) => (isSummaryMode ? w.anonymized_summary || w.summary : w.summary))
     );
     setHasEdits(false);
   };
@@ -561,52 +680,48 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
     setSavingCopy(true);
     setError(null);
     try {
-      const updated = buildPayloadCandidate();
-      await updateCandidateRecord(ownerId, candidate.id, {
-        candidateNumber: updated.candidateNumber,
-        fullName: updated.fullName,
-        currentTitle: updated.currentTitle,
-        email: updated.email,
-        whatsappPhone: updated.whatsappPhone,
-        secondPhone: updated.secondPhone,
-        linkedinUrl: updated.linkedinUrl,
-        githubUrl: updated.githubUrl,
-        portfolioUrl: updated.portfolioUrl,
-        suburb: updated.suburb,
-        city: updated.city,
-        state: updated.state,
-        location: updated.location,
-        citizenship: updated.citizenship,
-        passportNumber: updated.passportNumber,
-        idNumber: updated.idNumber,
-        dateOfBirth: updated.dateOfBirth,
-        noticePeriod: updated.noticePeriod,
-        currentSalary: updated.currentSalary,
-        salaryFrequency: updated.salaryFrequency,
-        desiredCompensation: updated.desiredCompensation,
-        yearsExperience: updated.yearsExperience,
-        summary: updated.summary,
-        speculativePitch: updated.speculativePitch,
-        skills: updated.skills,
-        workHistory: updated.workHistory,
-        education: updated.education,
-        certifications: updated.certifications,
-        languages: updated.languages,
-        sourceFileName: updated.sourceFileName,
-        stage: updated.stage,
-        assignedJobId: updated.assignedJobId,
-        assignedClientName: updated.assignedClientName,
-        recruiterNotes: updated.recruiterNotes,
-        formattedResumeDoc: updated.formattedResumeDoc,
-        candidateSummaryDoc: updated.candidateSummaryDoc,
-        candidateType: candidate.candidateType,
-        cvParsed: candidate.cvParsed,
-        formattedResumeGenerated: candidate.formattedResumeGenerated,
-        candidateSummaryGenerated: candidate.candidateSummaryGenerated,
-        attachments: candidate.attachments,
+      await updateCandidateRecord(
+        ownerId,
+        candidate.id,
+        {
+          ...candidate,
+          current_job_title: customTagline.trim() || candidate.current_job_title,
+          candidate_summary: isSummaryMode ? candidate.candidate_summary : workingIntro,
+          speculative_pitch: isSummaryMode ? workingIntro : candidate.speculative_pitch,
+        },
+        expRows.length
+      );
+
+      // Persist edited work history highlights/anonymized summaries back to candidate_experience rows
+      const expUpdates: Promise<void>[] = [];
+      expRows.forEach((row, idx) => {
+        const editedText = workingWorkTexts[idx];
+        if (typeof editedText !== 'string') return;
+        const currentField = anonymizedWork ? row.anonymized_summary || row.summary : row.summary;
+        if (editedText !== currentField) {
+          expUpdates.push(
+            updateCandidateExperienceRecord(ownerId, row.id, {
+              candidate_id: candidate.id,
+              job_title: row.job_title,
+              company: row.company,
+              start_date: row.start_date,
+              end_date: row.end_date,
+              is_current: row.is_current,
+              summary: anonymizedWork ? row.summary : editedText,
+              industry: row.industry || '',
+              anonymized_summary: anonymizedWork ? editedText : row.anonymized_summary || row.summary,
+            })
+          );
+        }
       });
+      if (expUpdates.length > 0) {
+        await Promise.all(expUpdates);
+        const refreshedExp = await fetchCandidateExperience(ownerId, candidate.id);
+        setExpRows(refreshedExp);
+      }
+
       setHasEdits(false);
-      setStatusMessage('Saved content edits back to candidate profile.');
+      setStatusMessage('Saved content edits back to candidate profile and work history.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save changes.');
     } finally {
@@ -634,7 +749,7 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
       const blob = await res.blob();
       const fileName = isSummaryMode
         ? `${refCode}_Candidate_Summary.docx`
-        : `${candidate.fullName.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Formatted_Resume.docx`;
+        : `${candidate.full_name.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Formatted_Resume.docx`;
 
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -674,22 +789,37 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
         const remainingAtts = (candidate.attachments || []).filter(
           (att) => att.label !== targetLabel
         );
+        const nextAttachments = [...remainingAtts, savedAtt];
         await updateCandidateAttachmentsAndFlags({
           ownerId,
           candidate,
-          attachments: [...remainingAtts, savedAtt],
-          formattedResumeGenerated: isSummaryMode ? candidate.formattedResumeGenerated : true,
-          candidateSummaryGenerated: isSummaryMode ? true : candidate.candidateSummaryGenerated,
+          attachments: nextAttachments,
           activitySummary: `Generated & saved "${fileName}" (${targetLabel}) using "${design.name}"`,
+          experienceCount: expRows.length,
         });
+        await updateCandidateRecord(
+          ownerId,
+          candidate.id,
+          {
+            ...candidate,
+            attachments: nextAttachments,
+            formatted_resume_generated: isSummaryMode
+              ? Boolean(candidate.formatted_resume_generated)
+              : true,
+            candidate_summary_generated: isSummaryMode
+              ? true
+              : Boolean(candidate.candidate_summary_generated),
+          },
+          expRows.length
+        );
       }
 
       await logActivity({
         ownerId,
         entityType: 'Candidate',
         entityId: candidate.id,
-        entityName: candidate.fullName,
-        actionType: 'Word Doc Exported',
+        entityName: candidate.full_name,
+        actionType: 'Document Generated',
         summary: `Exported ${isSummaryMode ? 'Candidate Summary' : 'Formatted Resume'} (.docx) using "${design.name}"`,
       });
       setStatusMessage(
@@ -752,6 +882,7 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
           uploadedAt: data.uploadedAt,
         },
         systemGenerated: autoGenerate,
+        experienceCount: expRows.length,
       });
       setStatusMessage(
         `Saved "${data.fileName}" as "${
@@ -771,9 +902,9 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
       ownerId,
       entityType: 'Candidate',
       entityId: candidate.id,
-      entityName: candidate.fullName,
-      actionType: 'Resume Generated',
-      summary: `Printed ${isSummaryMode ? 'Candidate Summary' : 'Formatted Resume'} for ${candidate.fullName}`,
+      entityName: candidate.full_name,
+      actionType: 'Document Generated',
+      summary: `Printed ${isSummaryMode ? 'Candidate Summary' : 'Formatted Resume'} for ${candidate.full_name}`,
     });
   };
 
@@ -791,21 +922,17 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
     ];
 
     for (const sId of design.sectionOrder) {
-      if (sId === 'recruiter_notes' && design.includeRecruiterNotes && candidate.recruiterNotes) {
-        mdLines.push(`## ${design.sectionTitles.recruiter_notes}\n${candidate.recruiterNotes}\n`);
+      if (sId === 'recruiter_notes' && design.includeRecruiterNotes && recruiterNotesCombined) {
+        mdLines.push(`## ${design.sectionTitles.recruiter_notes}\n${recruiterNotesCombined}\n`);
       }
       if (sId === 'summary' && design.includeSummarySection && workingIntro) {
         mdLines.push(`## ${design.sectionTitles.summary}\n${workingIntro}\n`);
       }
-      if (sId === 'skills' && design.includeSkillsSection && candidate.skills.length) {
-        mdLines.push(`## ${design.sectionTitles.skills}\n${candidate.skills.join(' · ')}\n`);
+      if (sId === 'skills' && design.includeSkillsSection && candidate.skill_set.length) {
+        mdLines.push(`## ${design.sectionTitles.skills}\n${candidate.skill_set.join(' · ')}\n`);
       }
-      if (
-        sId === 'experience' &&
-        design.includeExperienceSection &&
-        candidate.workHistory.length
-      ) {
-        const expText = candidate.workHistory
+      if (sId === 'experience' && design.includeExperienceSection && expRows.length) {
+        const expText = expRows
           .map((w, idx) => {
             const org = anonymizedWork
               ? `${w.industry || 'Confidential Sector'} Employer`
@@ -816,19 +943,20 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
               .filter(Boolean)
               .map((l) => `- ${l}`)
               .join('\n');
-            return `### ${w.role} — ${org} (${w.period})\n${bullets}`;
+            return `### ${w.job_title} — ${org} (${formatWorkPeriod(w)})\n${bullets}`;
           })
           .join('\n\n');
         mdLines.push(`## ${design.sectionTitles.experience}\n${expText}\n`);
       }
-      if (sId === 'education' && design.includeEducation && candidate.education.length) {
-        const eduText = candidate.education
-          .map(
-            (e) =>
-              `- **${e.degree}** · ${isSummaryMode ? 'Accredited Tertiary Institution' : e.institution}${
-                e.year ? ` (${e.year})` : ''
-              }`
-          )
+      if (sId === 'education' && design.includeEducation && eduRows.length) {
+        const eduText = eduRows
+          .map((e) => {
+            const yr = formatEducationYear(e);
+            const deg = [e.degree, e.major].filter(Boolean).join(' · ') || 'Qualification';
+            return `- **${deg}** · ${
+              isSummaryMode ? 'Accredited Tertiary Institution' : e.institution
+            }${yr ? ` (${yr})` : ''}`;
+          })
           .join('\n');
         mdLines.push(`## ${design.sectionTitles.education}\n${eduText}\n`);
       }
@@ -839,7 +967,7 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
     setTimeout(() => setCopiedMd(false), 2000);
   };
 
-  const salaryLine = formatRandSalary(candidate.currentSalary, candidate.salaryFrequency);
+  const salaryLine = formatRandSalary(candidate.current_salary, candidate.salary_frequency || '');
   const accentHex = /^#[0-9A-Fa-f]{6}$/.test(design.accentColor)
     ? design.accentColor
     : '#1D4ED8';
@@ -902,7 +1030,7 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
     <div className="space-y-5">
       {/* Live Qualification Checklist Banner for Selected Candidate */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden no-print">
-        <QualificationChecklistBanner candidate={candidate} />
+        <QualificationChecklistBanner candidate={candidate} experienceCount={expRows.length} />
       </div>
 
       {/* Top Studio Workspace Bar: Candidate + Document Slot + Saved Template Library */}
@@ -920,7 +1048,7 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
               >
                 {candidates.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.candidateNumber} · {c.fullName}
+                    {c.legacy_code} · {c.full_name}
                   </option>
                 ))}
               </select>
@@ -1569,7 +1697,7 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
                     />
                   </label>
                   <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
-                    <span>Location ({isSummaryMode ? 'City / State' : 'Full'})</span>
+                    <span>Location ({isSummaryMode ? 'City / Province' : 'Full'})</span>
                     <input
                       type="checkbox"
                       checked={design.includeLocation}
@@ -1669,15 +1797,19 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
                   />
                 </div>
 
-                {candidate.workHistory.length > 0 && (
+                {loadingRelations && (
+                  <p className="text-xs text-slate-500">Loading work &amp; education records...</p>
+                )}
+
+                {expRows.length > 0 && (
                   <div className="pt-2 border-t border-slate-200 space-y-2.5">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                       Role Bullets ({anonymizedWork ? 'Anonymized' : 'Formal'})
                     </p>
-                    {candidate.workHistory.map((item, idx) => (
-                      <div key={idx} className="space-y-1">
+                    {expRows.map((item, idx) => (
+                      <div key={item.id || idx} className="space-y-1">
                         <label className="block text-[11px] font-medium text-slate-700 truncate">
-                          {item.role} ·{' '}
+                          {item.job_title} ·{' '}
                           {anonymizedWork
                             ? `${item.industry || 'Confidential Sector'} Employer`
                             : item.company}
@@ -1905,31 +2037,31 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
                       : undefined
                   }
                 >
-                  {candidate.yearsExperience > 0 && (
-                    <span>{candidate.yearsExperience} yrs experience</span>
+                  {candidate.experience_years > 0 && (
+                    <span>{candidate.experience_years} yrs experience</span>
                   )}
-                  {design.includeSalaryAndNotice && candidate.noticePeriod && (
-                    <span>Notice: {candidate.noticePeriod}</span>
+                  {design.includeSalaryAndNotice && candidate.notice_period && (
+                    <span>Notice: {candidate.notice_period}</span>
                   )}
                   {design.includeSalaryAndNotice && salaryLine && (
                     <span>Current Comp: {salaryLine}</span>
                   )}
-                  {design.includeSalaryAndNotice && candidate.desiredCompensation && (
-                    <span>Target: {candidate.desiredCompensation}</span>
+                  {design.includeSalaryAndNotice && desiredCompDisplay && (
+                    <span>Target: {desiredCompDisplay}</span>
                   )}
                   {design.includeIdAndCitizenship && candidate.citizenship && (
                     <span>Citizenship: {candidate.citizenship}</span>
                   )}
-                  {!isSummaryMode && design.includeIdAndCitizenship && candidate.idNumber && (
-                    <span>ID: {candidate.idNumber}</span>
+                  {!isSummaryMode && design.includeIdAndCitizenship && candidate.id_number && (
+                    <span>ID: {candidate.id_number}</span>
                   )}
                   {!isSummaryMode &&
                     design.includeIdAndCitizenship &&
-                    candidate.passportNumber && (
-                      <span>Passport: {candidate.passportNumber}</span>
+                    candidate.passport_number && (
+                      <span>Passport: {candidate.passport_number}</span>
                     )}
-                  {!isSummaryMode && design.includeIdAndCitizenship && candidate.dateOfBirth && (
-                    <span>DOB: {candidate.dateOfBirth}</span>
+                  {!isSummaryMode && design.includeIdAndCitizenship && candidate.date_of_birth && (
+                    <span>DOB: {candidate.date_of_birth}</span>
                   )}
                 </div>
               </header>
@@ -1937,15 +2069,15 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
               {/* Dynamically Ordered & Styled Content Sections */}
               {design.sectionOrder.map((secId) => {
                 if (secId === 'recruiter_notes') {
-                  if (!design.includeRecruiterNotes || !candidate.recruiterNotes) return null;
+                  if (!design.includeRecruiterNotes || !recruiterNotesCombined) return null;
                   return (
                     <section key={secId} className={sectionGapClass}>
                       {renderSectionHeading(design.sectionTitles.recruiter_notes)}
                       <div
-                        className="mt-2.5 p-3.5 rounded-md border border-slate-200 text-sm text-slate-700 leading-relaxed"
+                        className="mt-2.5 p-3.5 rounded-md border border-slate-200 text-sm text-slate-700 leading-relaxed whitespace-pre-line"
                         style={{ backgroundColor: '#F8FAFC' }}
                       >
-                        {candidate.recruiterNotes}
+                        {recruiterNotesCombined}
                       </div>
                     </section>
                   );
@@ -1964,13 +2096,13 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
                 }
 
                 if (secId === 'skills') {
-                  if (!design.includeSkillsSection || candidate.skills.length === 0) return null;
+                  if (!design.includeSkillsSection || candidate.skill_set.length === 0) return null;
                   return (
                     <section key={secId} className={sectionGapClass}>
                       {renderSectionHeading(design.sectionTitles.skills)}
                       {design.skillsLayout === 'columns' ? (
                         <ul className="mt-2.5 grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5 text-sm text-slate-700">
-                          {candidate.skills.map((sk, idx) => (
+                          {candidate.skill_set.map((sk, idx) => (
                             <li key={idx} className="flex items-center gap-1.5 truncate">
                               <span
                                 className="w-1.5 h-1.5 rounded-xs shrink-0"
@@ -1982,7 +2114,7 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
                         </ul>
                       ) : (
                         <p className="mt-2.5 text-sm text-slate-700 leading-relaxed">
-                          {candidate.skills.join(' · ')}
+                          {candidate.skill_set.join(' · ')}
                         </p>
                       )}
                     </section>
@@ -1990,13 +2122,12 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
                 }
 
                 if (secId === 'experience') {
-                  if (!design.includeExperienceSection || candidate.workHistory.length === 0)
-                    return null;
+                  if (!design.includeExperienceSection || expRows.length === 0) return null;
                   return (
                     <section key={secId} className={sectionGapClass}>
                       {renderSectionHeading(design.sectionTitles.experience)}
                       <div className="mt-3 space-y-4">
-                        {candidate.workHistory.map((item, idx) => {
+                        {expRows.map((item, idx) => {
                           const orgName = anonymizedWork
                             ? `${item.industry || 'Confidential Sector'} Employer`
                             : item.company;
@@ -2004,18 +2135,19 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
                             .split('\n')
                             .map((line) => line.replace(/^[•\-*]\s*/, '').trim())
                             .filter(Boolean);
+                          const periodLabel = formatWorkPeriod(item);
                           return (
-                            <div key={idx}>
+                            <div key={item.id || idx}>
                               <div className="flex flex-wrap items-baseline justify-between gap-2">
                                 <div className="text-sm font-semibold text-slate-900">
-                                  {item.role}
+                                  {item.job_title}
                                   {orgName ? (
                                     <span className="font-normal text-slate-600"> — {orgName}</span>
                                   ) : null}
                                 </div>
-                                {item.period && (
+                                {periodLabel && (
                                   <span className="text-xs text-slate-500 font-mono-tabular shrink-0">
-                                    {item.period}
+                                    {periodLabel}
                                   </span>
                                 )}
                               </div>
@@ -2035,41 +2167,47 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
                 }
 
                 if (secId === 'education') {
-                  if (!design.includeEducation || candidate.education.length === 0) return null;
+                  if (!design.includeEducation || eduRows.length === 0) return null;
                   return (
                     <section key={secId} className={sectionGapClass}>
                       {renderSectionHeading(design.sectionTitles.education)}
                       <div className="mt-2.5 space-y-2">
-                        {candidate.education.map((edu, idx) => (
-                          <div key={idx} className="flex items-baseline justify-between gap-4 text-sm">
-                            <div>
-                              <span className="font-semibold text-slate-900">
-                                {edu.degree || 'Qualification'}
-                              </span>
-                              <span className="text-slate-600">
-                                {' '}
-                                ·{' '}
-                                {isSummaryMode
-                                  ? 'Accredited Tertiary Institution'
-                                  : edu.institution}
-                              </span>
+                        {eduRows.map((edu, idx) => {
+                          const yrLabel = formatEducationYear(edu);
+                          const degLabel =
+                            [edu.degree, edu.major].filter(Boolean).join(' · ') || 'Qualification';
+                          return (
+                            <div key={edu.id || idx} className="flex items-baseline justify-between gap-4 text-sm">
+                              <div>
+                                <span className="font-semibold text-slate-900">
+                                  {degLabel}
+                                </span>
+                                <span className="text-slate-600">
+                                  {' '}
+                                  ·{' '}
+                                  {isSummaryMode
+                                    ? 'Accredited Tertiary Institution'
+                                    : edu.institution}
+                                </span>
+                              </div>
+                              {yrLabel && (
+                                <span className="text-xs text-slate-500 font-mono-tabular shrink-0">
+                                  {yrLabel}
+                                </span>
+                              )}
                             </div>
-                            {edu.year && (
-                              <span className="text-xs text-slate-500 font-mono-tabular shrink-0">
-                                {edu.year}
-                              </span>
-                            )}
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </section>
                   );
                 }
 
                 if (secId === 'certifications') {
+                  const langs = candidate.languages || [];
                   if (
                     !design.includeCertificationsSection ||
-                    (candidate.certifications.length === 0 && candidate.languages.length === 0)
+                    (candidate.certifications.length === 0 && langs.length === 0)
                   ) {
                     return null;
                   }
@@ -2083,10 +2221,10 @@ export const ResumeStudio: React.FC<ResumeStudioProps> = ({
                             {candidate.certifications.join(' · ')}
                           </p>
                         )}
-                        {candidate.languages.length > 0 && (
+                        {langs.length > 0 && (
                           <p>
                             <span className="font-medium text-slate-900">Languages: </span>
-                            {candidate.languages.join(' · ')}
+                            {langs.join(' · ')}
                           </p>
                         )}
                       </div>

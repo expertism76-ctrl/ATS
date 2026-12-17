@@ -8,16 +8,18 @@ import {
 
 interface QualificationChecklistBannerProps {
   candidate: CandidateQualifiableInput;
+  experienceCount?: number;
   compact?: boolean;
   onStepClick?: (step: QualificationStepKey) => void;
 }
 
 export const QualificationChecklistBanner: React.FC<QualificationChecklistBannerProps> = ({
   candidate,
+  experienceCount,
   compact = false,
   onStepClick,
 }) => {
-  const evaluation = evaluateCandidateQualification(candidate);
+  const evaluation = evaluateCandidateQualification(candidate, experienceCount);
   const isQualified = evaluation.allQualified;
 
   if (compact) {
@@ -38,11 +40,7 @@ export const QualificationChecklistBanner: React.FC<QualificationChecklistBanner
                 ) : (
                   <Circle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 )}
-                <span
-                  className={
-                    step.passed ? 'font-medium text-emerald-900' : 'text-slate-500'
-                  }
-                >
+                <span className={step.passed ? 'font-medium text-emerald-900' : 'text-slate-500'}>
                   {step.label}
                 </span>
               </>
@@ -95,9 +93,7 @@ export const QualificationChecklistBanner: React.FC<QualificationChecklistBanner
     <section
       aria-label="Candidate Qualification Checklist"
       className={`border-b px-6 py-3 no-print ${
-        isQualified
-          ? 'bg-emerald-50/70 border-emerald-200'
-          : 'bg-slate-50 border-slate-200'
+        isQualified ? 'bg-emerald-50/70 border-emerald-200' : 'bg-slate-50 border-slate-200'
       }`}
     >
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">

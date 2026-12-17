@@ -1,30 +1,28 @@
 import {
+  APPLICATION_STAGES,
   CANDIDATE_STAGES,
-  CLIENT_STAGES,
+  CLIENT_STATUSES,
   EMPTY_DOC_REF,
   FIELD_LIMITS,
   JOB_STATUSES,
   NOTICE_PERIOD_OPTIONS,
-  SUBMISSION_STATUSES,
+  type Application,
+  type ApplicationStage,
   type Candidate,
   type CandidateDocRef,
   type CandidateDocumentSlot,
   type CandidateStage,
   type Client,
-  type ClientPipelineStage,
-  type ClientRelationshipType,
-  type Contact,
+  type ClientContact,
+  type ClientStatus,
+  type ContactStage,
   type EducationEntry,
   type EmailTemplate,
   type Job,
-  type JobEmploymentType,
-  type JobPriority,
   type JobStatus,
   type JobType,
   type NoticePeriodOption,
   type SalaryFrequencyOption,
-  type Submission,
-  type SubmissionStatus,
   type WorkHistoryEntry,
 } from '../types';
 
@@ -102,7 +100,7 @@ export function sanitizeFirestoreId(raw: unknown, prefix: string): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  const cleaned = trimmed.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, FIELD_LIMITS.idMax);
+  const cleaned = trimmed.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   if (!cleaned) return '';
   if (/^[a-zA-Z0-9_-]{1,128}$/.test(cleaned)) {
     return cleaned;
@@ -110,7 +108,7 @@ export function sanitizeFirestoreId(raw: unknown, prefix: string): string {
   return `${prefix}_${Date.now()}`;
 }
 
-export function sanitizeExternalUrl(raw: unknown, maxLen = 300): string {
+export function sanitizeExternalUrl(raw: unknown, maxLen = 400): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -124,7 +122,6 @@ export function sanitizeExternalUrl(raw: unknown, maxLen = 300): string {
     }
     return '';
   } catch {
-    // Allow bare domain without scheme only if safe
     if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(\/.*)?$/.test(trimmed)) {
       return `https://${trimmed}`.slice(0, maxLen);
     }
@@ -143,7 +140,7 @@ function asNumber(val: unknown, min = 0, max = 100000000): number {
   return Math.max(min, Math.min(max, num));
 }
 
-function asStringArray(val: unknown, maxItems: number, maxLen = 80): string[] {
+function asStringArray(val: unknown, maxItems: number, maxLen = 120): string[] {
   if (Array.isArray(val)) {
     return val
       .map((item) => asString(item, maxLen))
@@ -188,7 +185,6 @@ function extractEntityCollection(
   }
 
   if (isPlainObject(raw)) {
-    // Support keyed map { [id]: { ... } } or wrapped { items: [...] }
     if (Array.isArray(raw.items)) {
       const items: Record<string, unknown>[] = [];
       for (let i = 0; i < raw.items.length; i++) {
@@ -224,112 +220,132 @@ function extractEntityCollection(
 
 export interface ImportedClientRecord {
   sourceId: string;
-  companyName: string;
-  relationshipType: ClientRelationshipType;
-  pipelineStage: ClientPipelineStage;
+  company_type: string;
+  company_name: string;
+  reg_number: string;
   industry: string;
+  about_us: string;
   website: string;
+  status: ClientStatus;
   location: string;
+  estimated_deal_value: number;
+  fee_terms: string;
+  next_follow_up: string;
+  // Optional inline primary contact info to spawn a relational client_contacts row
   primaryContactName: string;
   primaryContactTitle: string;
   primaryContactEmail: string;
   primaryContactPhone: string;
-  estimatedDealValue: number;
-  feeTerms: string;
-  nextFollowUp: string;
-  notes: string;
 }
 
 export interface ImportedContactRecord {
   sourceId: string;
-  clientId: string;
+  client_id: string | null;
   clientName: string;
-  fullName: string;
-  jobTitle: string;
-  department: string;
+  first_name: string;
+  last_name: string;
+  full_name: string;
   email: string;
-  phone: string;
-  mobilePhone: string;
-  linkedinUrl: string;
-  isPrimary: boolean;
-  notes: string;
+  secondary_email: string;
+  job_title: string;
+  department: string;
+  division: string;
+  team: string;
+  work_phone: string;
+  mobile: string;
+  linkedin_url: string;
+  is_primary_contact: boolean;
+  contact_stage: ContactStage;
+  mailing_street: string;
+  mailing_city: string;
+  mailing_state: string;
+  mailing_zip: string;
+  mailing_country: string;
+  owner_name: string;
+  source: string;
+  opt_in_status: string;
+  email_opt_out: boolean;
 }
 
 export interface ImportedJobRecord {
   sourceId: string;
   title: string;
-  jobType: JobType;
-  clientId: string;
+  job_type: JobType;
+  client_id: string;
   clientName: string;
+  hiring_manager_id: string | null;
   department: string;
   location: string;
-  employmentType: JobEmploymentType;
-  compensationRange: string;
-  feePercentage: number;
+  employment_type: string;
+  rate_or_salary_range: string;
+  fee_percentage: number;
   status: JobStatus;
-  priority: JobPriority;
+  priority: 'Normal' | 'High' | 'Urgent';
   description: string;
-  requiredSkills: string[];
+  required_skills: string[];
 }
 
 export interface ImportedCandidateRecord {
   sourceId: string;
-  candidateNumber: string;
-  fullName: string;
-  currentTitle: string;
+  legacy_code: string;
+  first_name: string;
+  last_name: string;
+  full_name: string;
+  current_job_title: string;
+  current_employer: string;
   email: string;
-  whatsappPhone: string;
-  secondPhone: string;
-  linkedinUrl: string;
-  githubUrl: string;
-  portfolioUrl: string;
-  suburb: string;
+  secondary_email: string;
+  mobile: string;
+  phone: string;
+  linkedin_url: string;
+  sharepoint_url: string;
+  street: string;
   city: string;
-  state: string;
-  location: string;
+  state_province: string;
+  current_location: string;
   citizenship: string;
-  passportNumber: string;
-  idNumber: string;
-  dateOfBirth: string;
-  noticePeriod: NoticePeriodOption;
-  currentSalary: number;
-  salaryFrequency: SalaryFrequencyOption;
-  desiredCompensation: string;
-  yearsExperience: number;
-  summary: string;
-  speculativePitch: string;
-  skills: string[];
+  passport_number: string;
+  id_number: string;
+  date_of_birth: string;
+  notice_period: string;
+  current_salary: number;
+  expected_salary: number;
+  salary_frequency: SalaryFrequencyOption;
+  experience_years: number;
+  candidate_summary: string;
+  speculative_pitch: string;
+  skill_set: string[];
   workHistory: WorkHistoryEntry[];
   education: EducationEntry[];
   certifications: string[];
   languages: string[];
-  sourceFileName: string;
-  stage: CandidateStage;
+  source_file_name: string;
+  candidate_stage: CandidateStage;
   assignedJobId: string;
-  assignedClientName: string;
   recruiterNotes: string;
-  formattedResumeDoc: CandidateDocRef;
-  candidateSummaryDoc: CandidateDocRef;
+  formatted_resume_doc: CandidateDocRef;
+  candidate_summary_doc: CandidateDocRef;
 }
 
 export interface ImportedSubmissionRecord {
   sourceId: string;
-  jobId: string;
+  job_id: string;
   jobTitle: string;
   jobType: JobType;
-  clientId: string;
+  client_id: string | null;
   clientName: string;
-  candidateId: string;
+  candidate_id: string;
   candidateName: string;
-  candidateNumber: string;
-  recipientEmail: string;
-  emailTemplateId: string;
-  emailSubject: string;
-  emailBody: string;
-  attachedDocType: CandidateDocumentSlot;
-  attachedDocName: string;
-  attachedDocUrl: string;
-  status: SubmissionStatus;
+  legacy_code: string;
+  recipient_email: string;
+  email_template_id: string;
+  email_subject: string;
+  email_body: string;
+  attached_doc_type: CandidateDocumentSlot;
+  attached_doc_name: string;
+  attached_doc_url: string;
+  stage: ApplicationStage;
+  status: string;
 }
 
 export interface ImportedResumeRecord {
@@ -424,6 +440,7 @@ const RAW_SCRAPE_DEBUG_KEYS = new Set<string>([
 const PRESERVED_CONTENT_KEYS = new Set<string>([
   'description',
   'notes',
+  'about_us',
   'summary',
   'speculativepitch',
   'body',
@@ -468,7 +485,13 @@ function stripRawScrapeFields(record: Record<string, unknown>, isRoot = false): 
       }
       if (isPlainObject(val)) {
         const approxKeyCount = Object.keys(val).length;
-        if (approxKeyCount > 0 && normKey !== 'company' && normKey !== 'client' && normKey !== 'formattedresumedoc' && normKey !== 'candidatesummarydoc') {
+        if (
+          approxKeyCount > 0 &&
+          normKey !== 'company' &&
+          normKey !== 'client' &&
+          normKey !== 'formattedresumedoc' &&
+          normKey !== 'candidatesummarydoc'
+        ) {
           stripped += stripRawScrapeFields(val, false);
         }
       }
@@ -518,16 +541,16 @@ function normalizeWorkHistoryInput(raw: unknown): WorkHistoryEntry[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter(isPlainObject)
-    .slice(0, FIELD_LIMITS.workHistoryMax)
+    .slice(0, 15)
     .map((w) => {
       const highlights = asString(w.highlights ?? w.summary ?? w.description, 1200);
       return {
         company: asString(w.company ?? w.employer, 120) || 'Company',
-        role: asString(w.role ?? w.title, 120) || 'Role',
+        role: asString(w.role ?? w.job_title ?? w.title, 120) || 'Role',
         period: asString(w.period ?? w.dates, 80),
         industry: asString(w.industry, 100),
         highlights,
-        anonymizedSummary: asString(w.anonymizedSummary, 1200) || highlights,
+        anonymizedSummary: asString(w.anonymizedSummary ?? w.anonymized_summary, 1200) || highlights,
       };
     });
 }
@@ -536,21 +559,17 @@ function normalizeEducationInput(raw: unknown): EducationEntry[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter(isPlainObject)
-    .slice(0, FIELD_LIMITS.educationMax)
+    .slice(0, 10)
     .map((e) => ({
       institution: asString(e.institution ?? e.school, 140) || 'Institution',
       degree: asString(e.degree ?? e.qualification, 140),
-      year: asString(e.year ?? e.graduationYear, 40),
+      year: asString(e.year ?? e.graduationYear ?? e.end_date, 40),
     }));
 }
 
-export function validateAndNormalizeTransferPayload(rawInput: unknown): {
-  ok: true;
-  bundle: ValidatedTransferBundle;
-} | {
-  ok: false;
-  error: string;
-} {
+export function validateAndNormalizeTransferPayload(rawInput: unknown):
+  | { ok: true; bundle: ValidatedTransferBundle }
+  | { ok: false; error: string } {
   let rootObj: unknown = rawInput;
   if (typeof rawInput === 'string') {
     const trimmed = rawInput.trim();
@@ -590,8 +609,6 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
   const hasAnyKnownEntity =
     categories.some((cat) => cat in entityContainer) || 'companies' in entityContainer;
 
-  // Support optional { schema, data: { ... } } or flat { schema, clients, ... }
-  // Also accept unversioned { clients/companies, contacts, jobs } exports seamlessly.
   const rawSchema =
     typeof rootObj.schema === 'string'
       ? rootObj.schema.trim()
@@ -634,28 +651,18 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
 
   for (const cat of categories) {
     const res = extractEntityCollection(entityContainer, cat);
-    if (res.error) {
-      return { ok: false, error: res.error };
-    }
+    if (res.error) return { ok: false, error: res.error };
     extracted[cat] = res.items;
   }
 
-  // Also support top-level "companies" alias (merge with clients if present)
   if ('companies' in entityContainer && entityContainer.companies != null) {
-    const companiesRes = extractEntityCollection(
-      { clients: entityContainer.companies },
-      'clients'
-    );
+    const companiesRes = extractEntityCollection({ clients: entityContainer.companies }, 'clients');
     if (companiesRes.error) {
-      return {
-        ok: false,
-        error: companiesRes.error.replace('"clients"', '"companies"'),
-      };
+      return { ok: false, error: companiesRes.error.replace('"clients"', '"companies"') };
     }
     extracted.clients = [...extracted.clients, ...companiesRes.items];
   }
 
-  // Strip oversized raw scrape/HTML debug fields at root and per record before normalizing
   let strippedDebugFieldCount = stripRawScrapeFields(rootObj, true);
   if (entityContainer !== rootObj) {
     strippedDebugFieldCount += stripRawScrapeFields(entityContainer, true);
@@ -682,46 +689,41 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
         raw.companyId ??
         raw.company_id ??
         raw.sourceId ??
-        raw.source_id ??
-        raw.externalId ??
-        raw.external_id,
+        raw.source_id,
       'cli'
     );
-    const companyName = asString(
-      raw.companyName ?? raw.company_name ?? raw.name ?? raw.company,
-      FIELD_LIMITS.companyMax
+    const company_name = asString(
+      raw.company_name ?? raw.companyName ?? raw.name ?? raw.company,
+      160
     );
-    if (!companyName) {
+    if (!company_name) {
       warnings.push({
         category: 'clients',
         recordLabel: `Client #${idx + 1}`,
-        message: 'Missing company_name / companyName; defaulted to "Unnamed Account".',
+        message: 'Missing company_name; defaulted to "Unnamed Account".',
         severity: 'warning',
       });
     }
 
     const rawRel = asString(
-      raw.relationshipType ?? raw.relationship_type ?? raw.type ?? raw.leadStatus ?? raw.lead_status,
+      raw.status ?? raw.relationshipType ?? raw.relationship_type ?? raw.type,
       30
     ).toLowerCase();
-    const relationshipType: ClientRelationshipType =
-      rawRel === 'customer' || rawRel === 'active' || rawRel === 'client'
-        ? 'Customer'
-        : 'Lead';
-
-    const rawStage = asString(raw.pipelineStage ?? raw.pipeline_stage ?? raw.stage, 40);
-    const pipelineStage: ClientPipelineStage = (CLIENT_STAGES as readonly string[]).includes(rawStage)
-      ? (rawStage as ClientPipelineStage)
-      : relationshipType === 'Customer'
-        ? 'Active Client'
-        : 'New Lead';
+    const status: ClientStatus =
+      (CLIENT_STATUSES as readonly string[]).includes(asString(raw.status, 30))
+        ? (asString(raw.status, 30) as ClientStatus)
+        : rawRel === 'inactive'
+          ? 'Inactive'
+          : rawRel === 'customer' || rawRel === 'active' || rawRel === 'client'
+            ? 'Active'
+            : 'Lead';
 
     const rawContacts = Array.isArray(raw.contacts) ? raw.contacts.filter(isPlainObject) : [];
     for (const nc of rawContacts) {
-      const ncName = asString(nc.fullName ?? nc.full_name ?? nc.name, FIELD_LIMITS.nameMax);
-      const ncEmail = asString(nc.email ?? nc.work_email, FIELD_LIMITS.emailMax);
-      const ncPhone = asString(nc.phone ?? nc.mobilePhone ?? nc.mobile_phone, FIELD_LIMITS.phoneMax);
-      const ncLinkedin = asString(nc.linkedinUrl ?? nc.linkedin_url ?? nc.linkedin, FIELD_LIMITS.urlMax);
+      const ncName = asString(nc.fullName ?? nc.full_name ?? nc.name, 160);
+      const ncEmail = asString(nc.email ?? nc.work_email, FIELD_LIMITS.email);
+      const ncPhone = asString(nc.phone ?? nc.mobilePhone ?? nc.mobile_phone, FIELD_LIMITS.phone);
+      const ncLinkedin = asString(nc.linkedinUrl ?? nc.linkedin_url ?? nc.linkedin, FIELD_LIMITS.url);
       const isPlaceholderSeat =
         ncName.toLowerCase().startsWith('target ') && !ncEmail && !ncPhone && !ncLinkedin;
       if (!isPlaceholderSeat && (ncName || ncEmail)) {
@@ -729,134 +731,74 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
           ...nc,
           company_id: nc.company_id ?? nc.companyId ?? nc.client_id ?? nc.clientId ?? sourceId,
           company_name:
-            nc.company_name ??
-            nc.companyName ??
-            nc.client_name ??
-            nc.clientName ??
-            (companyName || 'Unnamed Account'),
+            nc.company_name ?? nc.companyName ?? nc.client_name ?? nc.clientName ?? (company_name || 'Unnamed Account'),
         });
       }
     }
 
     const preferredContact =
       rawContacts.find((c) => asString(c.email, 160) || asString(c.phone, 40)) ||
-      rawContacts.find((c) => asString(c.roleType ?? c.role_type, 60).toLowerCase().includes('hiring')) ||
       rawContacts[0] ||
       null;
 
     const primaryContactName =
-      asString(
-        raw.primaryContactName ?? raw.primary_contact_name ?? raw.contactName ?? raw.contact_name,
-        FIELD_LIMITS.nameMax
-      ) ||
+      asString(raw.primaryContactName ?? raw.primary_contact_name ?? raw.contactName, 160) ||
       (preferredContact
-        ? asString(preferredContact.fullName ?? preferredContact.full_name ?? preferredContact.name, FIELD_LIMITS.nameMax)
+        ? asString(preferredContact.fullName ?? preferredContact.full_name ?? preferredContact.name, 160)
         : '');
     const primaryContactTitle =
-      asString(
-        raw.primaryContactTitle ?? raw.primary_contact_title ?? raw.contactTitle ?? raw.contact_title,
-        FIELD_LIMITS.nameMax
-      ) ||
+      asString(raw.primaryContactTitle ?? raw.primary_contact_title ?? raw.contactTitle, 140) ||
       (preferredContact
-        ? asString(preferredContact.jobTitle ?? preferredContact.job_title ?? preferredContact.title, FIELD_LIMITS.nameMax)
+        ? asString(preferredContact.jobTitle ?? preferredContact.job_title ?? preferredContact.title, 140)
         : '');
     const primaryContactEmail =
       asString(
-        raw.primaryContactEmail ?? raw.primary_contact_email ?? raw.contactEmail ?? raw.contact_email ?? raw.email,
-        FIELD_LIMITS.emailMax
-      ) ||
-      (preferredContact ? asString(preferredContact.email, FIELD_LIMITS.emailMax) : '');
+        raw.primaryContactEmail ?? raw.primary_contact_email ?? raw.contactEmail ?? raw.email,
+        FIELD_LIMITS.email
+      ) || (preferredContact ? asString(preferredContact.email, FIELD_LIMITS.email) : '');
     const primaryContactPhone =
       asString(
-        raw.primaryContactPhone ??
-          raw.primary_contact_phone ??
-          raw.contactPhone ??
-          raw.contact_phone ??
-          raw.phone ??
-          raw.companyPhone ??
-          raw.company_phone,
-        FIELD_LIMITS.phoneMax
-      ) || (preferredContact ? asString(preferredContact.phone, FIELD_LIMITS.phoneMax) : '');
+        raw.primaryContactPhone ?? raw.primary_contact_phone ?? raw.contactPhone ?? raw.phone,
+        FIELD_LIMITS.phone
+      ) || (preferredContact ? asString(preferredContact.phone, FIELD_LIMITS.phone) : '');
 
-    const directNotes = asString(raw.notes, FIELD_LIMITS.notesMax);
-    let enrichedNotes = directNotes;
-    if (!enrichedNotes) {
-      const noteParts: string[] = [];
-      const angle = asString(raw.headhuntingAngle, 600);
-      if (angle) noteParts.push(`BD Angle: ${angle}`);
-
-      const tier = asString(raw.companyTier, 40);
-      const teamSize = asString(raw.estimatedEngTeamSize, 60);
-      const openRoles = raw.openRoleCount !== undefined ? asNumber(raw.openRoleCount, 0, 10000) : 0;
-      const urgency = raw.bdUrgencyScore !== undefined ? asNumber(raw.bdUrgencyScore, 0, 100) : 0;
-      const metaBits = [
-        tier ? `Tier: ${tier}` : '',
-        teamSize ? `Team: ${teamSize}` : '',
-        openRoles > 0 ? `Open Roles: ${openRoles}` : '',
-        urgency > 0 ? `BD Urgency: ${urgency}/100` : '',
-      ].filter(Boolean);
-      if (metaBits.length > 0) noteParts.push(metaBits.join(' · '));
-
-      const stack = asStringArray(raw.coreTechStack, 15, 80);
-      if (stack.length > 0) noteParts.push(`Core Stack: ${stack.join(', ')}`);
-
-      if (rawContacts.length > 0) {
-        const seatLines = rawContacts
-          .slice(0, 6)
-          .map((c) => {
-            const cTitle = asString(c.title ?? c.name, 80);
-            const cRole = asString(c.roleType, 40);
-            const cDept = asString(c.department, 50);
-            return [cTitle, cRole, cDept].filter(Boolean).join(' · ');
-          })
-          .filter(Boolean);
-        if (seatLines.length > 0) {
-          noteParts.push(`Target Decision-Maker Seats:\n- ${seatLines.join('\n- ')}`);
-        }
-      }
-
-      const sourceLinks = asStringArray(raw.sourceLinks, 5, 260)
-        .map((l) => sanitizeExternalUrl(l, 260))
-        .filter(Boolean);
-      if (sourceLinks.length > 0) {
-        noteParts.push(`Source Signals:\n${sourceLinks.join('\n')}`);
-      }
-
-      if (mapContextName) {
-        noteParts.push(`Talent Hub Map: ${mapContextName}`);
-      }
-
-      enrichedNotes = noteParts.join('\n\n').slice(0, FIELD_LIMITS.notesMax);
-    }
-
-    const companyTier = asString(raw.companyTier, 40);
-    const currency = asString(raw.currency, 12);
-    const feeTerms =
-      asString(raw.feeTerms ?? raw.fee_terms, 120) ||
-      (companyTier ? `${companyTier}${currency ? ` · ${currency}` : ''}` : '');
+    const directAbout = asString(raw.about_us ?? raw.notes ?? raw.description, FIELD_LIMITS.longText);
+    const enrichedAbout =
+      directAbout ||
+      [
+        asString(raw.headhuntingAngle, 600) ? `BD Angle: ${asString(raw.headhuntingAngle, 600)}` : '',
+        asStringArray(raw.coreTechStack, 15, 80).length > 0
+          ? `Core Stack: ${asStringArray(raw.coreTechStack, 15, 80).join(', ')}`
+          : '',
+        mapContextName ? `Talent Hub Map: ${mapContextName}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+        .slice(0, FIELD_LIMITS.longText);
 
     return {
       sourceId,
-      companyName: companyName || 'Unnamed Account',
-      relationshipType,
-      pipelineStage,
-      industry: asString(raw.industry ?? raw.sicSector, 100),
-      website: sanitizeExternalUrl(raw.website ?? raw.url ?? raw.domain, 250),
-      location: asString(raw.location ?? raw.region ?? raw.city, 120),
+      company_type: asString(raw.company_type ?? raw.companyTier ?? raw.relationshipType, 120),
+      company_name: company_name || 'Unnamed Account',
+      reg_number: asString(raw.reg_number ?? raw.regNumber, 80),
+      industry: asString(raw.industry ?? raw.sicSector, 120),
+      about_us: enrichedAbout,
+      website: sanitizeExternalUrl(raw.website ?? raw.url ?? raw.domain, 300),
+      status,
+      location: asString(raw.location ?? raw.region ?? raw.city, 160),
+      estimated_deal_value: Math.round(
+        asNumber(raw.estimated_deal_value ?? raw.estimatedDealValue ?? raw.dealValue, 0, 100000000)
+      ),
+      fee_terms: asString(raw.fee_terms ?? raw.feeTerms, 120),
+      next_follow_up: asString(raw.next_follow_up ?? raw.nextFollowUp, 40),
       primaryContactName,
       primaryContactTitle,
       primaryContactEmail,
       primaryContactPhone,
-      estimatedDealValue: Math.round(
-        asNumber(raw.estimatedDealValue ?? raw.estimated_deal_value ?? raw.dealValue ?? raw.deal_value, 0, 100000000)
-      ),
-      feeTerms,
-      nextFollowUp: asString(raw.nextFollowUp ?? raw.next_follow_up, 40),
-      notes: enrichedNotes,
     };
   });
 
-  // 2. Contacts (top-level contacts array + non-placeholder nested client.contacts)
+  // 2. Client Contacts
   const rawContactPool = [...extracted.contacts, ...nestedClientContacts];
   const contacts: ImportedContactRecord[] = rawContactPool.map((raw, idx) => {
     const nestedCompanyObj = isPlainObject(raw.company)
@@ -868,16 +810,13 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
       raw.id ?? raw.contactId ?? raw.contact_id ?? raw.sourceId ?? raw.source_id,
       'cnt'
     );
-    const clientId = sanitizeFirestoreId(
+    const rawCliId = sanitizeFirestoreId(
       raw.company_id ??
         raw.companyId ??
         raw.client_id ??
         raw.clientId ??
-        raw.parentCompanyId ??
-        raw.parent_company_id ??
         nestedCompanyObj?.id ??
-        nestedCompanyObj?.company_id ??
-        nestedCompanyObj?.companyId,
+        nestedCompanyObj?.company_id,
       'cli'
     );
     const clientName = asString(
@@ -887,61 +826,65 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
         raw.clientName ??
         raw.company ??
         nestedCompanyObj?.company_name ??
-        nestedCompanyObj?.companyName ??
         nestedCompanyObj?.name,
-      FIELD_LIMITS.companyMax
+      160
     );
-    const fullNameFromParts = [
-      asString(raw.first_name ?? raw.firstName, 60),
-      asString(raw.last_name ?? raw.lastName, 60),
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const fullName = asString(
-      raw.fullName ?? raw.full_name ?? raw.name ?? fullNameFromParts,
-      FIELD_LIMITS.nameMax
+    const first_name = asString(raw.first_name ?? raw.firstName, 120);
+    const last_name = asString(raw.last_name ?? raw.lastName, 120);
+    const fullNameFromParts = [first_name, last_name].filter(Boolean).join(' ');
+    const full_name = asString(
+      raw.full_name ?? raw.fullName ?? raw.name ?? fullNameFromParts,
+      160
     );
-    const email = asString(raw.email ?? raw.work_email ?? raw.email_address, FIELD_LIMITS.emailMax);
+    const email = asString(raw.email ?? raw.work_email ?? raw.email_address, FIELD_LIMITS.email);
 
-    if (!fullName) {
+    if (!full_name) {
       warnings.push({
         category: 'contacts',
         recordLabel: `Contact #${idx + 1}`,
-        message: 'Missing full name; defaulted to "Unnamed Contact".',
+        message: 'Missing full_name; defaulted to "Unnamed Contact".',
         severity: 'warning',
       });
     }
-    if (!clientId && !clientName) {
+    if (!rawCliId && !clientName) {
       warnings.push({
         category: 'contacts',
-        recordLabel: fullName || email || `Contact #${idx + 1}`,
-        message: 'Missing company_id and company_name; contact cannot be linked unless a parent company is specified.',
-        severity: 'blocking',
+        recordLabel: full_name || email || `Contact #${idx + 1}`,
+        message: 'No company specified; will be imported with client_id = null.',
+        severity: 'warning',
       });
     }
 
+    const stageRaw = asString(raw.contact_stage ?? raw.type, 30).toLowerCase();
+    const contact_stage: ContactStage = stageRaw === 'lead' ? 'Lead' : 'Active';
+
     return {
       sourceId,
-      clientId,
+      client_id: rawCliId || null,
       clientName,
-      fullName: fullName || 'Unnamed Contact',
-      jobTitle: asString(
-        raw.jobTitle ?? raw.job_title ?? raw.role ?? raw.title ?? raw.position ?? raw.role_title,
-        120
-      ),
-      department: asString(raw.department ?? raw.function ?? raw.roleType ?? raw.role_type, 80),
+      first_name,
+      last_name,
+      full_name: full_name || 'Unnamed Contact',
       email,
-      phone: asString(raw.phone ?? raw.work_phone ?? raw.direct_phone, FIELD_LIMITS.phoneMax),
-      mobilePhone: asString(
-        raw.mobilePhone ?? raw.mobile_phone ?? raw.whatsappPhone ?? raw.whatsapp_phone ?? raw.mobile,
-        FIELD_LIMITS.phoneMax
-      ),
-      linkedinUrl: sanitizeExternalUrl(
-        raw.linkedinUrl ?? raw.linkedin_url ?? raw.linkedin,
-        FIELD_LIMITS.urlMax
-      ),
-      isPrimary: Boolean(raw.isPrimary ?? raw.is_primary ?? raw.primary),
-      notes: asString(raw.notes ?? raw.targetRoles, 2000),
+      secondary_email: asString(raw.secondary_email ?? raw.secondaryEmail, FIELD_LIMITS.email),
+      job_title: asString(raw.job_title ?? raw.jobTitle ?? raw.role ?? raw.title, 140),
+      department: asString(raw.department ?? raw.function, 120),
+      division: asString(raw.division, 120),
+      team: asString(raw.team, 120),
+      work_phone: asString(raw.work_phone ?? raw.phone ?? raw.direct_phone, FIELD_LIMITS.phone),
+      mobile: asString(raw.mobile ?? raw.mobilePhone ?? raw.mobile_phone, FIELD_LIMITS.phone),
+      linkedin_url: sanitizeExternalUrl(raw.linkedin_url ?? raw.linkedinUrl ?? raw.linkedin, FIELD_LIMITS.url),
+      is_primary_contact: Boolean(raw.is_primary_contact ?? raw.isPrimary ?? raw.is_primary),
+      contact_stage,
+      mailing_street: asString(raw.mailing_street ?? raw.street, 240),
+      mailing_city: asString(raw.mailing_city ?? raw.city, 120),
+      mailing_state: asString(raw.mailing_state ?? raw.state, 120),
+      mailing_zip: asString(raw.mailing_zip ?? raw.zip, 40),
+      mailing_country: asString(raw.mailing_country ?? raw.country, 120),
+      owner_name: asString(raw.owner_name, 120),
+      source: asString(raw.source, 120),
+      opt_in_status: asString(raw.opt_in_status, 120),
+      email_opt_out: Boolean(raw.email_opt_out),
     };
   });
 
@@ -957,19 +900,16 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
       'job'
     );
     const title = asString(
-      raw.title ?? raw.job_title ?? raw.jobTitle ?? raw.roleTitle ?? raw.role_title ?? raw.name,
-      FIELD_LIMITS.titleMax
+      raw.title ?? raw.job_title ?? raw.jobTitle ?? raw.roleTitle ?? raw.name,
+      160
     );
-    const clientId = sanitizeFirestoreId(
+    const client_id = sanitizeFirestoreId(
       raw.company_id ??
         raw.companyId ??
         raw.client_id ??
         raw.clientId ??
-        raw.parentCompanyId ??
-        raw.parent_company_id ??
         nestedCompanyObj?.id ??
-        nestedCompanyObj?.company_id ??
-        nestedCompanyObj?.companyId,
+        nestedCompanyObj?.company_id,
       'cli'
     );
     const clientName = asString(
@@ -979,9 +919,8 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
         raw.clientName ??
         raw.company ??
         nestedCompanyObj?.company_name ??
-        nestedCompanyObj?.companyName ??
         nestedCompanyObj?.name,
-      FIELD_LIMITS.companyMax
+      160
     );
 
     if (!title) {
@@ -992,230 +931,182 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
         severity: 'warning',
       });
     }
-    if (!clientId && !clientName) {
+    if (!client_id && !clientName) {
       warnings.push({
         category: 'jobs',
         recordLabel: title || `Job #${idx + 1}`,
-        message: 'Missing linked company_id and company_name; job cannot be linked to a client.',
+        message: 'Missing linked client_id and company_name; job cannot be linked to a client.',
         severity: 'blocking',
       });
     }
 
-    const rawJobType = asString(raw.jobType ?? raw.job_type ?? raw.type, 30).toLowerCase();
+    const rawJobType = asString(raw.job_type ?? raw.jobType ?? raw.type, 30).toLowerCase();
     const rawStatusStr = asString(raw.status, 40);
-    const rawStatusUpper = rawStatusStr.toUpperCase();
-    const jobType: JobType =
-      rawJobType === 'lead' || (!rawJobType && rawStatusUpper === 'LEAD')
+    const job_type: JobType =
+      rawJobType === 'lead' || (!rawJobType && rawStatusStr.toUpperCase() === 'LEAD')
         ? 'Lead'
         : 'Live Job';
-
-    const rawEmp = asString(
-      raw.employmentType ?? raw.employment_type ?? raw.workType ?? raw.work_type,
-      40
-    );
-    const rawEmpLower = rawEmp.toLowerCase();
-    const employmentType: JobEmploymentType = (
-      ['Full-Time', 'Contract', 'Retained Search', 'Fractional'] as const
-    ).includes(rawEmp as JobEmploymentType)
-      ? (rawEmp as JobEmploymentType)
-      : rawEmpLower.includes('contract') || rawEmpLower.includes('temp')
-        ? 'Contract'
-        : rawEmpLower.includes('retained')
-          ? 'Retained Search'
-          : rawEmpLower.includes('fractional') || rawEmpLower.includes('part')
-            ? 'Fractional'
-            : 'Full-Time';
 
     const rawStatusLower = rawStatusStr.toLowerCase();
     const status: JobStatus = (JOB_STATUSES as readonly string[]).includes(rawStatusStr)
       ? (rawStatusStr as JobStatus)
-      : rawStatusLower === 'interviewing'
-        ? 'Interviewing'
-        : rawStatusLower === 'offer pending' || rawStatusLower === 'offer'
-          ? 'Offer Pending'
-          : rawStatusLower === 'filled' || rawStatusLower === 'closed'
-            ? 'Filled'
-            : rawStatusLower === 'on hold' || rawStatusLower === 'paused'
-              ? 'On Hold'
-              : rawStatusLower === 'archived'
-                ? 'Archived'
-                : 'Open';
+      : rawStatusLower.includes('hold') || rawStatusLower.includes('pause')
+        ? 'On Hold'
+        : rawStatusLower === 'filled'
+          ? 'Filled'
+          : rawStatusLower === 'closed' || rawStatusLower === 'archived'
+            ? 'Closed'
+            : 'Open';
 
     const daysOpen = raw.daysOpen !== undefined ? asNumber(raw.daysOpen, 0, 3650) : 0;
     const rawPriority = asString(raw.priority, 30);
-    const priority: JobPriority = (['Urgent', 'High', 'Normal'] as const).includes(rawPriority as JobPriority)
-      ? (rawPriority as JobPriority)
-      : daysOpen >= 40
-        ? 'Urgent'
-        : daysOpen >= 15
-          ? 'High'
-          : 'Normal';
+    const priority: 'Normal' | 'High' | 'Urgent' =
+      rawPriority === 'Urgent' || rawPriority === 'High'
+        ? rawPriority
+        : daysOpen >= 40
+          ? 'Urgent'
+          : daysOpen >= 15
+            ? 'High'
+            : 'Normal';
 
-    const requiredSkills = asStringArray(
-      raw.requiredSkills ?? raw.required_skills ?? raw.skills ?? raw.techStack ?? raw.tech_stack,
-      FIELD_LIMITS.requiredSkillsMax,
-      80
+    const required_skills = asStringArray(
+      raw.required_skills ?? raw.requiredSkills ?? raw.skills ?? raw.techStack,
+      30,
+      120
     );
 
     const seniority = asString(raw.seniority, 60) || mapContextSeniority;
-    const currency = asString(raw.currency, 12) || 'ZAR';
-    const compType = asString(raw.compType ?? raw.comp_type, 20);
-    const salaryMinRaw = raw.salaryMin ?? raw.salary_min;
-    const salaryMaxRaw = raw.salaryMax ?? raw.salary_max;
-    const salaryMinNum =
-      salaryMinRaw !== null && salaryMinRaw !== undefined ? asNumber(salaryMinRaw, 0, 100000000) : 0;
-    const salaryMaxNum =
-      salaryMaxRaw !== null && salaryMaxRaw !== undefined ? asNumber(salaryMaxRaw, 0, 100000000) : 0;
-    const formattedSalaryBounds =
-      salaryMinNum > 0 || salaryMaxNum > 0
-        ? `${currency} ${salaryMinNum || '—'} – ${salaryMaxNum || '—'}${compType ? ` (${compType})` : ''}`
-        : '';
-    const compensationRange = asString(
-      formattedSalaryBounds ||
-        raw.compensationRange ||
-        raw.compensation_range ||
-        raw.salaryRange ||
-        raw.salary_range ||
-        raw.compensation ||
-        raw.salary,
-      80
+    const rate_or_salary_range = asString(
+      raw.rate_or_salary_range ??
+        raw.compensationRange ??
+        raw.compensation_range ??
+        raw.salaryRange ??
+        raw.compensation,
+      120
     );
 
-    let description = asString(raw.description, FIELD_LIMITS.descriptionMax);
-    if (!description) {
-      const descParts: string[] = [];
-      const metaBits = [
-        seniority ? `Seniority: ${seniority}` : '',
-        daysOpen > 0 ? `Days Open: ${daysOpen}d` : '',
-        asString(raw.hiringStatus ?? raw.hiring_status, 30)
-          ? `Signal Status: ${asString(raw.hiringStatus ?? raw.hiring_status, 30)}`
-          : '',
-        compensationRange ? `Comp: ${compensationRange}` : '',
-      ].filter(Boolean);
-      if (metaBits.length > 0) descParts.push(metaBits.join(' · '));
-      if (requiredSkills.length > 0) descParts.push(`Tech Stack: ${requiredSkills.join(', ')}`);
-      const sourceUrl = sanitizeExternalUrl(raw.sourceUrl ?? raw.source_url, 300);
-      if (sourceUrl) descParts.push(`Source Vacancy Ad: ${sourceUrl}`);
-      if (mapContextName) descParts.push(`Talent Hub Map Context: ${mapContextName}`);
-      description = descParts.join('\n\n').slice(0, FIELD_LIMITS.descriptionMax);
+    let description = asString(raw.description, 6000);
+    if (!description && required_skills.length > 0) {
+      description = `Tech Stack: ${required_skills.join(', ')}`;
     }
 
     return {
       sourceId,
       title: title || 'Untitled Role',
-      jobType,
-      clientId,
+      job_type,
+      client_id,
       clientName,
-      department: asString(raw.department ?? raw.function ?? raw.job_function ?? seniority, 80),
-      location:
-        asString(raw.location ?? raw.region, 120) ||
-        (['remote', 'hybrid', 'on-site', 'onsite'].includes(rawEmpLower) ? rawEmp : ''),
-      employmentType,
-      compensationRange,
-      feePercentage: Math.round(asNumber(raw.feePercentage ?? raw.fee_percentage, 0, 100) * 100) / 100,
+      hiring_manager_id: sanitizeFirestoreId(raw.hiring_manager_id, 'cnt') || null,
+      department: asString(raw.department ?? raw.function ?? seniority, 100),
+      location: asString(raw.location ?? raw.region, 140),
+      employment_type: asString(raw.employment_type ?? raw.employmentType ?? 'Full-Time', 80) || 'Full-Time',
+      rate_or_salary_range,
+      fee_percentage: Math.round(asNumber(raw.fee_percentage ?? raw.feePercentage, 0, 100) * 100) / 100,
       status,
       priority,
       description,
-      requiredSkills,
+      required_skills,
     };
   });
 
-  // 3. Candidates
+  // 4. Candidates
   const candidates: ImportedCandidateRecord[] = extracted.candidates.map((raw, idx) => {
     const sourceId = sanitizeFirestoreId(raw.id ?? raw.candidateId, 'cand');
-    const fullName = asString(raw.fullName ?? raw.name, FIELD_LIMITS.nameMax);
-    const email = asString(raw.email, FIELD_LIMITS.emailMax);
-    const whatsappPhone = asString(raw.whatsappPhone ?? raw.phone ?? raw.mobile, FIELD_LIMITS.phoneMax);
+    const first_name = asString(raw.first_name ?? raw.firstName, 120);
+    const last_name = asString(raw.last_name ?? raw.lastName, 120);
+    const full_name = asString(
+      raw.full_name ?? raw.fullName ?? raw.name ?? [first_name, last_name].filter(Boolean).join(' '),
+      160
+    );
+    const email = asString(raw.email, FIELD_LIMITS.email);
+    const mobile = asString(raw.mobile ?? raw.whatsappPhone ?? raw.phone, FIELD_LIMITS.phone);
 
-    if (!fullName) {
+    if (!full_name) {
       warnings.push({
         category: 'candidates',
         recordLabel: `Candidate #${idx + 1}`,
-        message: 'Missing fullName; defaulted to "Unnamed Candidate".',
-        severity: 'warning',
-      });
-    }
-    if (!email && !whatsappPhone) {
-      warnings.push({
-        category: 'candidates',
-        recordLabel: fullName || `Candidate #${idx + 1}`,
-        message: 'Missing both email and WhatsApp/mobile phone.',
+        message: 'Missing full_name; defaulted to "Unnamed Candidate".',
         severity: 'warning',
       });
     }
 
-    const rawNotice = asString(raw.noticePeriod, 40);
-    const noticePeriod: NoticePeriodOption = (NOTICE_PERIOD_OPTIONS as readonly string[]).includes(rawNotice)
-      ? (rawNotice as NoticePeriodOption)
-      : '';
+    const rawNotice = asString(raw.notice_period ?? raw.noticePeriod, 80);
+    const notice_period: NoticePeriodOption | string = (NOTICE_PERIOD_OPTIONS as readonly string[]).includes(rawNotice)
+      ? rawNotice
+      : rawNotice;
 
-    const rawFreq = asString(raw.salaryFrequency, 30);
-    const salaryFrequency: SalaryFrequencyOption =
-      rawFreq === 'Per Month' || rawFreq === 'Per Hour' ? rawFreq : '';
+    const rawFreq = asString(raw.salary_frequency ?? raw.salaryFrequency, 30);
+    const salary_frequency: SalaryFrequencyOption =
+      rawFreq === 'Per Month' || rawFreq === 'Per Hour' || rawFreq === 'Per Annum' ? rawFreq : '';
 
-    const rawStage = asString(raw.stage, 40);
-    const stage: CandidateStage = (CANDIDATE_STAGES as readonly string[]).includes(rawStage)
+    const rawStage = asString(raw.candidate_stage ?? raw.stage, 40);
+    const candidate_stage: CandidateStage = (CANDIDATE_STAGES as readonly string[]).includes(rawStage)
       ? (rawStage as CandidateStage)
-      : rawStage === 'Client Submitted'
-        ? 'Submitted'
-        : 'Sourced';
+      : rawStage === 'Screening'
+        ? 'Screened'
+        : rawStage === 'Interviewing'
+          ? 'Interview'
+          : 'Sourced';
 
-    const suburb = asString(raw.suburb, 120);
+    const street = asString(raw.street ?? raw.suburb, 240);
     const city = asString(raw.city, 120);
-    const state = asString(raw.state, 120);
-    const location = asString(raw.location, FIELD_LIMITS.locationMax) || [suburb, city, state].filter(Boolean).join(', ');
-    const citizenship = asString(raw.citizenship, 80);
+    const state_province = asString(raw.state_province ?? raw.state, 120);
+    const current_location =
+      asString(raw.current_location ?? raw.location, 240) || [street, city, state_province].filter(Boolean).join(', ');
+    const citizenship = asString(raw.citizenship, 120);
     const isSa = citizenship.toLowerCase().includes('south africa');
-    const summary = asString(raw.summary, FIELD_LIMITS.summaryMax);
+    const candidate_summary = asString(raw.candidate_summary ?? raw.summary, 6000);
 
     return {
       sourceId,
-      candidateNumber: asString(raw.candidateNumber ?? raw.refNumber, FIELD_LIMITS.candidateNumberMax),
-      fullName: fullName || 'Unnamed Candidate',
-      currentTitle: asString(raw.currentTitle ?? raw.title, FIELD_LIMITS.nameMax),
+      legacy_code: asString(raw.legacy_code ?? raw.candidateNumber ?? raw.refNumber, 80),
+      first_name,
+      last_name,
+      full_name: full_name || 'Unnamed Candidate',
+      current_job_title: asString(raw.current_job_title ?? raw.currentTitle ?? raw.title, 160),
+      current_employer: asString(raw.current_employer, 160),
       email,
-      whatsappPhone,
-      secondPhone: asString(raw.secondPhone, FIELD_LIMITS.phoneMax),
-      linkedinUrl: sanitizeExternalUrl(raw.linkedinUrl ?? raw.linkedin, FIELD_LIMITS.urlMax),
-      githubUrl: sanitizeExternalUrl(raw.githubUrl ?? raw.github, FIELD_LIMITS.urlMax),
-      portfolioUrl: sanitizeExternalUrl(raw.portfolioUrl ?? raw.portfolio, FIELD_LIMITS.urlMax),
-      suburb,
+      secondary_email: asString(raw.secondary_email, FIELD_LIMITS.email),
+      mobile,
+      phone: asString(raw.phone ?? raw.secondPhone, FIELD_LIMITS.phone),
+      linkedin_url: sanitizeExternalUrl(raw.linkedin_url ?? raw.linkedinUrl ?? raw.linkedin, FIELD_LIMITS.url),
+      sharepoint_url: sanitizeExternalUrl(raw.sharepoint_url, FIELD_LIMITS.url),
+      street,
       city,
-      state,
-      location,
+      state_province,
+      current_location,
       citizenship,
-      passportNumber: isSa ? '' : asString(raw.passportNumber, 60),
-      idNumber: asString(raw.idNumber, 60),
-      dateOfBirth: asString(raw.dateOfBirth, 40),
-      noticePeriod,
-      currentSalary: Math.round(asNumber(raw.currentSalary ?? raw.salary, 0, 100000000)),
-      salaryFrequency,
-      desiredCompensation: asString(raw.desiredCompensation, 80),
-      yearsExperience: Math.round(asNumber(raw.yearsExperience, 0, 70) * 10) / 10,
-      summary,
-      speculativePitch: asString(raw.speculativePitch, FIELD_LIMITS.summaryMax) || summary,
-      skills: asStringArray(raw.skills, FIELD_LIMITS.skillsMax, 80),
+      passport_number: isSa ? '' : asString(raw.passport_number ?? raw.passportNumber, 80),
+      id_number: asString(raw.id_number ?? raw.idNumber, 80),
+      date_of_birth: asString(raw.date_of_birth ?? raw.dateOfBirth, 40),
+      notice_period,
+      current_salary: Math.round(asNumber(raw.current_salary ?? raw.currentSalary ?? raw.salary, 0, 100000000)),
+      expected_salary: Math.round(asNumber(raw.expected_salary ?? raw.expectedSalary, 0, 100000000)),
+      salary_frequency,
+      experience_years: Math.round(asNumber(raw.experience_years ?? raw.yearsExperience, 0, 80) * 10) / 10,
+      candidate_summary,
+      speculative_pitch: asString(raw.speculative_pitch ?? raw.speculativePitch, 4000) || candidate_summary.slice(0, 4000),
+      skill_set: asStringArray(raw.skill_set ?? raw.skills, 50, 160),
       workHistory: normalizeWorkHistoryInput(raw.workHistory),
       education: normalizeEducationInput(raw.education),
-      certifications: asStringArray(raw.certifications, FIELD_LIMITS.certificationsMax, 100),
-      languages: asStringArray(raw.languages, FIELD_LIMITS.languagesMax, 60),
-      sourceFileName: asString(raw.sourceFileName, 200),
-      stage,
+      certifications: asStringArray(raw.certifications, FIELD_LIMITS.certificationsMax, 160),
+      languages: asStringArray(raw.languages, FIELD_LIMITS.languagesMax, 80),
+      source_file_name: asString(raw.source_file_name ?? raw.sourceFileName, 200),
+      candidate_stage,
       assignedJobId: sanitizeFirestoreId(raw.assignedJobId ?? raw.jobId, 'job'),
-      assignedClientName: asString(raw.assignedClientName, FIELD_LIMITS.nameMax),
-      recruiterNotes: asString(raw.recruiterNotes ?? raw.notes, FIELD_LIMITS.notesMax),
-      formattedResumeDoc: normalizeDocRefInput(raw.formattedResumeDoc),
-      candidateSummaryDoc: normalizeDocRefInput(raw.candidateSummaryDoc),
+      recruiterNotes: asString(raw.recruiterNotes ?? raw.notes, FIELD_LIMITS.longText),
+      formatted_resume_doc: normalizeDocRefInput(raw.formatted_resume_doc ?? raw.formattedResumeDoc),
+      candidate_summary_doc: normalizeDocRefInput(raw.candidate_summary_doc ?? raw.candidateSummaryDoc),
     };
   });
 
-  // 4. Resumes (maps onto candidate profile / doc slots)
+  // 5. Resumes
   const resumes: ImportedResumeRecord[] = extracted.resumes.map((raw, idx) => {
     const sourceId = sanitizeFirestoreId(raw.id ?? raw.resumeId, 'res');
-    const candidateId = sanitizeFirestoreId(raw.candidateId, 'cand');
-    const candidateNumber = asString(raw.candidateNumber, FIELD_LIMITS.candidateNumberMax);
-    const candidateEmail = asString(raw.candidateEmail ?? raw.email, FIELD_LIMITS.emailMax);
-    const candidateName = asString(raw.candidateName ?? raw.fullName, FIELD_LIMITS.nameMax);
+    const candidateId = sanitizeFirestoreId(raw.candidateId ?? raw.candidate_id, 'cand');
+    const candidateNumber = asString(raw.candidateNumber ?? raw.legacy_code, 80);
+    const candidateEmail = asString(raw.candidateEmail ?? raw.email, FIELD_LIMITS.email);
+    const candidateName = asString(raw.candidateName ?? raw.full_name ?? raw.fullName, 160);
     const rawSlot = asString(raw.documentType ?? raw.docType ?? raw.slot ?? raw.type, 40).toLowerCase();
     const documentType: CandidateDocumentSlot =
       rawSlot.includes('summary') || rawSlot.includes('speculative')
@@ -1226,7 +1117,7 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
       warnings.push({
         category: 'resumes',
         recordLabel: `Resume #${idx + 1}`,
-        message: 'No candidateId, candidateNumber, email, or candidateName to link resume to a candidate.',
+        message: 'No candidate reference to link resume to a candidate.',
         severity: 'blocking',
       });
     }
@@ -1242,29 +1133,19 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
       url: sanitizeExternalUrl(raw.url ?? raw.fileUrl ?? raw.downloadUrl, 400),
       sizeBytes: Math.round(asNumber(raw.sizeBytes, 0, 25000000)),
       uploadedAt: asString(raw.uploadedAt ?? raw.updatedAt ?? raw.createdAt, 60),
-      summary: asString(raw.summary ?? raw.intro ?? raw.customIntro, FIELD_LIMITS.summaryMax),
-      speculativePitch: asString(raw.speculativePitch, FIELD_LIMITS.summaryMax),
-      skills: asStringArray(raw.skills, FIELD_LIMITS.skillsMax, 80),
+      summary: asString(raw.summary ?? raw.intro ?? raw.customIntro, 6000),
+      speculativePitch: asString(raw.speculativePitch, 4000),
+      skills: asStringArray(raw.skills, 50, 160),
       workHistory: normalizeWorkHistoryInput(raw.workHistory),
     };
   });
 
-  // 5. Email Templates
+  // 6. Email Templates
   const emailTemplates: ImportedEmailTemplateRecord[] = extracted.emailTemplates.map((raw, idx) => {
     const sourceId = sanitizeFirestoreId(raw.id ?? raw.templateId, 'tpl');
     const name = asString(raw.name, 120);
     const subject = asString(raw.subject, 240);
     const body = asString(raw.body, 6000);
-
-    if (!name || !subject || !body) {
-      warnings.push({
-        category: 'emailTemplates',
-        recordLabel: name || `Template #${idx + 1}`,
-        message: 'Missing name, subject, or body; fallback placeholder text will be applied.',
-        severity: 'warning',
-      });
-    }
-
     const rawTarget = asString(raw.targetJobType ?? raw.jobType, 30).toLowerCase();
     const targetJobType: JobType = rawTarget === 'lead' ? 'Lead' : 'Live Job';
 
@@ -1278,29 +1159,28 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
     };
   });
 
-  // 6. Submissions
+  // 7. Applications / Submissions
   const submissions: ImportedSubmissionRecord[] = extracted.submissions.map((raw, idx) => {
-    const sourceId = sanitizeFirestoreId(raw.id ?? raw.submissionId, 'sub');
-    const jobId = sanitizeFirestoreId(raw.jobId, 'job');
-    const clientId = sanitizeFirestoreId(raw.clientId, 'cli');
-    const candidateId = sanitizeFirestoreId(raw.candidateId, 'cand');
-    const candidateName = asString(raw.candidateName, 120);
-    const jobTitle = asString(raw.jobTitle, 140);
+    const sourceId = sanitizeFirestoreId(raw.id ?? raw.submissionId, 'app');
+    const job_id = sanitizeFirestoreId(raw.job_id ?? raw.jobId, 'job');
+    const client_id = sanitizeFirestoreId(raw.client_id ?? raw.clientId, 'cli') || null;
+    const candidate_id = sanitizeFirestoreId(raw.candidate_id ?? raw.candidateId, 'cand');
+    const candidateName = asString(raw.candidateName, 160);
+    const jobTitle = asString(raw.jobTitle, 160);
 
-    if (!jobId || !candidateId) {
+    if (!job_id || !candidate_id) {
       warnings.push({
         category: 'submissions',
-        recordLabel: `${candidateName || 'Candidate'} → ${jobTitle || `Submission #${idx + 1}`}`,
-        message: 'Missing jobId or candidateId reference; may be skipped if link cannot be resolved.',
+        recordLabel: `${candidateName || 'Candidate'} → ${jobTitle || `Application #${idx + 1}`}`,
+        message: 'Missing job_id or candidate_id reference; may be skipped if link cannot be resolved.',
         severity: 'blocking',
       });
     }
 
     const rawJobType = asString(raw.jobType, 30).toLowerCase();
     const jobType: JobType = rawJobType === 'lead' ? 'Lead' : 'Live Job';
-
-    const rawDocType = asString(raw.attachedDocType, 40).toLowerCase();
-    const attachedDocType: CandidateDocumentSlot =
+    const rawDocType = asString(raw.attached_doc_type ?? raw.attachedDocType, 40).toLowerCase();
+    const attached_doc_type: CandidateDocumentSlot =
       rawDocType === 'candidate_summary'
         ? 'candidate_summary'
         : rawDocType === 'formatted_resume'
@@ -1309,29 +1189,32 @@ export function validateAndNormalizeTransferPayload(rawInput: unknown): {
             ? 'candidate_summary'
             : 'formatted_resume';
 
-    const rawStatus = asString(raw.status, 40);
-    const status: SubmissionStatus = (SUBMISSION_STATUSES as readonly string[]).includes(rawStatus)
-      ? (rawStatus as SubmissionStatus)
+    const rawStage = asString(raw.stage ?? raw.status, 40);
+    const stage: ApplicationStage = (APPLICATION_STAGES as readonly string[]).includes(rawStage)
+      ? (rawStage as ApplicationStage)
       : 'Submitted';
 
     return {
       sourceId,
-      jobId,
-      jobTitle: jobTitle || 'Role Submission',
+      job_id,
+      jobTitle: jobTitle || 'Role Application',
       jobType,
-      clientId,
-      clientName: asString(raw.clientName, 120) || 'Client Account',
-      candidateId,
+      client_id,
+      clientName: asString(raw.clientName, 160) || 'Client Account',
+      candidate_id,
       candidateName: candidateName || 'Candidate',
-      candidateNumber: asString(raw.candidateNumber, 40) || 'EXP-IMPORTED',
-      recipientEmail: asString(raw.recipientEmail, 160),
-      emailTemplateId: sanitizeFirestoreId(raw.emailTemplateId, 'tpl'),
-      emailSubject: asString(raw.emailSubject, 240) || `Candidate Submission — ${jobTitle || 'Role'}`,
-      emailBody: asString(raw.emailBody, 6000) || 'Imported submission record from Expertism Talent Hub.',
-      attachedDocType,
-      attachedDocName: asString(raw.attachedDocName, 200),
-      attachedDocUrl: sanitizeExternalUrl(raw.attachedDocUrl, 400),
-      status,
+      legacy_code: asString(raw.candidateNumber ?? raw.legacy_code, 80) || 'EXP-IMPORTED',
+      recipient_email: asString(raw.recipient_email ?? raw.recipientEmail, 180),
+      email_template_id: sanitizeFirestoreId(raw.email_template_id ?? raw.emailTemplateId, 'tpl'),
+      email_subject:
+        asString(raw.email_subject ?? raw.emailSubject, 240) || `Candidate Submission — ${jobTitle || 'Role'}`,
+      email_body:
+        asString(raw.email_body ?? raw.emailBody, 6000) || 'Imported application record.',
+      attached_doc_type,
+      attached_doc_name: asString(raw.attached_doc_name ?? raw.attachedDocName, 200),
+      attached_doc_url: sanitizeExternalUrl(raw.attached_doc_url ?? raw.attachedDocUrl, 400),
+      stage,
+      status: asString(raw.status, 80) || stage,
     };
   });
 
@@ -1367,10 +1250,11 @@ export function computeImportPreviewStats(
   bundle: ValidatedTransferBundle,
   existing: {
     clients: Client[];
-    contacts?: Contact[];
+    contacts?: ClientContact[];
     jobs: Job[];
     candidates: Candidate[];
-    submissions: Submission[];
+    applications?: Application[];
+    submissions?: Application[];
     emailTemplates: EmailTemplate[];
   }
 ): CategoryPreviewCount[] {
@@ -1379,7 +1263,8 @@ export function computeImportPreviewStats(
   const contactIds = new Set(existingContactList.map((c) => c.id));
   const jobIds = new Set(existing.jobs.map((j) => j.id));
   const candidateIds = new Set(existing.candidates.map((c) => c.id));
-  const submissionIds = new Set(existing.submissions.map((s) => s.id));
+  const existingApps = existing.applications ?? existing.submissions ?? [];
+  const submissionIds = new Set(existingApps.map((s) => s.id));
   const templateIds = new Set(existing.emailTemplates.map((t) => t.id));
 
   const clientMatches = bundle.clients.filter((c) => c.sourceId && clientIds.has(c.sourceId)).length;
@@ -1394,8 +1279,8 @@ export function computeImportPreviewStats(
     (r) =>
       (r.candidateId && (candidateIds.has(r.candidateId) || incomingCandIds.has(r.candidateId))) ||
       (r.candidateNumber &&
-        (existing.candidates.some((c) => c.candidateNumber === r.candidateNumber) ||
-          bundle.candidates.some((c) => c.candidateNumber === r.candidateNumber))) ||
+        (existing.candidates.some((c) => c.legacy_code === r.candidateNumber) ||
+          bundle.candidates.some((c) => c.legacy_code === r.candidateNumber))) ||
       (r.candidateEmail &&
         (existing.candidates.some((c) => c.email.toLowerCase() === r.candidateEmail.toLowerCase()) ||
           bundle.candidates.some((c) => c.email.toLowerCase() === r.candidateEmail.toLowerCase())))
@@ -1411,7 +1296,7 @@ export function computeImportPreviewStats(
     },
     {
       category: 'contacts',
-      label: 'Contacts',
+      label: 'Client Contacts',
       incoming: bundle.contacts.length,
       matchingExisting: contactMatches,
       newRecords: bundle.contacts.length - contactMatches,
@@ -1432,7 +1317,7 @@ export function computeImportPreviewStats(
     },
     {
       category: 'submissions',
-      label: 'Submissions',
+      label: 'Applications',
       incoming: bundle.submissions.length,
       matchingExisting: submissionMatches,
       newRecords: bundle.submissions.length - submissionMatches,

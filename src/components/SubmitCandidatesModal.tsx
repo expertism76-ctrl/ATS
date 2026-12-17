@@ -20,6 +20,8 @@ import {
 } from '../utils/candidateQualification';
 import {
   DEFAULT_EMAIL_TEMPLATES,
+  fetchCandidateEducation,
+  fetchCandidateExperience,
   submitCandidatesToJob,
   updateCandidateDocumentSlot,
 } from '../services/firestoreService';
@@ -28,7 +30,7 @@ import type {
   CandidateDocRef,
   CandidateDocumentSlot,
   Client,
-  Contact,
+  ClientContact,
   EmailTemplate,
   Job,
 } from '../types';
@@ -37,7 +39,7 @@ interface SubmitCandidatesModalProps {
   ownerId: string;
   job: Job;
   client: Client | null;
-  contacts: Contact[];
+  contacts: ClientContact[];
   candidates: Candidate[];
   emailTemplates: EmailTemplate[];
   onClose: () => void;
@@ -55,28 +57,33 @@ function interpolateTemplate(
   params: {
     candidate: Candidate;
     job: Job;
-    client: Client | null;
+    clientName: string;
     contactName?: string;
     attachedDocName: string;
     isLead: boolean;
   }
 ): string {
-  const { candidate, job, client, contactName, attachedDocName, isLead } = params;
+  const { candidate, job, clientName, contactName, attachedDocName, isLead } = params;
   const candidateDisplayName = isLead
-    ? `Candidate ${candidate.candidateNumber}`
-    : candidate.fullName;
+    ? `Candidate ${candidate.legacy_code}`
+    : candidate.full_name;
 
   const replacements: Record<string, string> = {
     '{{candidateName}}': candidateDisplayName,
-    '{{candidateNumber}}': candidate.candidateNumber || 'EXP-REF',
-    '{{currentTitle}}': candidate.currentTitle || 'Specialist',
+    '{{candidateNumber}}': candidate.legacy_code || 'EXP-REF',
+    '{{currentTitle}}': candidate.current_job_title || 'Specialist',
     '{{jobTitle}}': job.title,
-    '{{companyName}}': job.clientName,
-    '{{contactName}}': contactName || client?.primaryContactName || 'Hiring Team',
-    '{{noticePeriod}}': candidate.noticePeriod || 'To be confirmed',
-    '{{salaryDisplay}}': formatRandSalary(candidate.currentSalary, candidate.salaryFrequency),
-    '{{skillsSummary}}': candidate.skills.slice(0, 8).join(', ') || 'See attached profile',
-    '{{speculativePitch}}': candidate.speculativePitch || candidate.summary || 'Experienced specialist',
+    '{{companyName}}': clientName,
+    '{{contactName}}': contactName || 'Hiring Team',
+    '{{noticePeriod}}': candidate.notice_period || 'To be confirmed',
+    '{{salaryDisplay}}': formatRandSalary(
+      candidate.current_salary,
+      candidate.salary_frequency || ''
+    ),
+    '{{skillsSummary}}':
+      (candidate.skill_set || []).slice(0, 8).join(', ') || 'See attached profile',
+    '{{speculativePitch}}':
+      candidate.speculative_pitch || candidate.candidate_summary || 'Experienced specialist',
     '{{attachedDocName}}': attachedDocName || 'Attached PDF',
   };
 
@@ -97,55 +104,65 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
   onClose,
   onSubmitted,
 }) => {
-  const isLeadJob = job.jobType === 'Lead';
-  const requiredSlot: CandidateDocumentSlot = isLeadJob ? 'candidate_summary' : 'formatted_resume';
+  const isLeadJob = job.job_type === 'Lead';
+  const requiredSlot: CandidateDocumentSlot = isLeadJob
+    ? 'candidate_summary'
+    : 'formatted_resume';
   const requiredSlotLabel = isLeadJob ? 'Candidate Summary' : 'Formatted Resume';
+  const clientName = client?.company_name || 'Client';
 
   const clientContacts = useMemo(
     () =>
       contacts
-        .filter((c) => c.clientId === job.clientId)
-        .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.fullName.localeCompare(b.fullName)),
-    [contacts, job.clientId]
+        .filter((c) => c.client_id === job.client_id)
+        .sort(
+          (a, b) =>
+            Number(b.id === job.hiring_manager_id) - Number(a.id === job.hiring_manager_id) ||
+            Number(b.is_primary_contact) - Number(a.is_primary_contact) ||
+            a.full_name.localeCompare(b.full_name)
+        ),
+    [contacts, job.client_id, job.hiring_manager_id]
   );
 
   const initialContact =
-    clientContacts.find((c) => c.isPrimary && c.email) ||
+    clientContacts.find((c) => c.id === job.hiring_manager_id && c.email) ||
+    clientContacts.find((c) => c.is_primary_contact && c.email) ||
     clientContacts.find((c) => c.email) ||
     clientContacts[0] ||
     null;
 
-  // Build available templates: saved templates first, falling back to DEFAULT_EMAIL_TEMPLATES
   const availableTemplates = useMemo(() => {
-    const matching = emailTemplates.filter((t) => t.targetJobType === job.jobType);
+    const matching = emailTemplates.filter((t) => t.targetJobType === job.job_type);
     if (matching.length > 0) return matching;
-    const fallbackDefault = DEFAULT_EMAIL_TEMPLATES.find((t) => t.targetJobType === job.jobType);
+    const fallbackDefault = DEFAULT_EMAIL_TEMPLATES.find(
+      (t) => t.targetJobType === job.job_type
+    );
     return fallbackDefault
       ? [
           {
-            id: `builtin-${job.jobType === 'Lead' ? 'lead' : 'live'}`,
+            id: `builtin-${job.job_type === 'Lead' ? 'lead' : 'live'}`,
             ownerId,
             ...fallbackDefault,
+            createdAt: null,
+            updatedAt: null,
           },
         ]
       : [];
-  }, [emailTemplates, job.jobType, ownerId]);
+  }, [emailTemplates, job.job_type, ownerId]);
 
   const defaultTemplate =
     availableTemplates.find((t) => t.isDefault) || availableTemplates[0];
 
   const [selectedTemplateId, setSelectedTemplateId] = useState(defaultTemplate?.id || '');
   const [selectedContactId, setSelectedContactId] = useState(initialContact?.id || '');
-  const [recipientEmail, setRecipientEmail] = useState(
-    initialContact?.email || client?.primaryContactEmail || ''
-  );
+  const [recipientEmail, setRecipientEmail] = useState(initialContact?.email || '');
 
   const activeContact = clientContacts.find((c) => c.id === selectedContactId) || null;
-  const activeContactName = activeContact?.fullName || client?.primaryContactName || 'Hiring Team';
+  const activeContactName = activeContact?.full_name || 'Hiring Team';
 
   const primaryCandidate = candidates[0];
-  const getDocRef = (c: Candidate): CandidateDocRef =>
-    isLeadJob ? c.candidateSummaryDoc : c.formattedResumeDoc;
+  const getDocRef = (c: Candidate): CandidateDocRef | undefined =>
+    isLeadJob ? c.candidate_summary_doc : c.formatted_resume_doc;
 
   const [subjectDraft, setSubjectDraft] = useState(() =>
     defaultTemplate && primaryCandidate
@@ -153,12 +170,15 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
         ? interpolateTemplate(defaultTemplate.subject, {
             candidate: primaryCandidate,
             job,
-            client,
-            contactName: initialContact?.fullName || client?.primaryContactName,
-            attachedDocName: getDocRef(primaryCandidate)?.fileName || `${requiredSlotLabel}.pdf`,
+            clientName,
+            contactName: initialContact?.full_name,
+            attachedDocName:
+              getDocRef(primaryCandidate)?.fileName || `${requiredSlotLabel}.pdf`,
             isLead: isLeadJob,
           })
-        : `${isLeadJob ? 'Speculative Candidate Summaries' : 'Shortlist Submission'}: ${candidates.length} candidates for ${job.title} — ${job.clientName}`
+        : `${
+            isLeadJob ? 'Speculative Candidate Summaries' : 'Shortlist Submission'
+          }: ${candidates.length} candidates for ${job.title} — ${clientName}`
       : `Submission for ${job.title}`
   );
 
@@ -168,8 +188,8 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
       return interpolateTemplate(defaultTemplate.body, {
         candidate: primaryCandidate,
         job,
-        client,
-        contactName: initialContact?.fullName || client?.primaryContactName,
+        clientName,
+        contactName: initialContact?.full_name,
         attachedDocName: getDocRef(primaryCandidate)?.fileName || `${requiredSlotLabel}.pdf`,
         isLead: isLeadJob,
       });
@@ -194,7 +214,7 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
         interpolateTemplate(tpl.subject, {
           candidate: primaryCandidate,
           job,
-          client,
+          clientName,
           contactName: overrideContactName ?? activeContactName,
           attachedDocName: getDocRef(primaryCandidate)?.fileName || `${requiredSlotLabel}.pdf`,
           isLead: isLeadJob,
@@ -204,7 +224,7 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
         interpolateTemplate(tpl.body, {
           candidate: primaryCandidate,
           job,
-          client,
+          clientName,
           contactName: overrideContactName ?? activeContactName,
           attachedDocName: getDocRef(primaryCandidate)?.fileName || `${requiredSlotLabel}.pdf`,
           isLead: isLeadJob,
@@ -212,7 +232,9 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
       );
     } else {
       setSubjectDraft(
-        `${isLeadJob ? 'Speculative Candidate Summaries' : 'Shortlist Submission'}: ${candidates.length} candidates for ${job.title}`
+        `${
+          isLeadJob ? 'Speculative Candidate Summaries' : 'Shortlist Submission'
+        }: ${candidates.length} candidates for ${job.title}`
       );
       setBodyDraft(tpl.body);
     }
@@ -228,8 +250,45 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
     try {
       const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
       let res: Response;
+      let experienceCount: number | undefined;
 
       if (autoGenerate) {
+        const [expRows, eduRows] = await Promise.all([
+          fetchCandidateExperience(ownerId, candidate.id),
+          fetchCandidateEducation(ownerId, candidate.id),
+        ]);
+        experienceCount = expRows.length;
+
+        const workHistory = expRows.map((e) => ({
+          company: e.company,
+          role: e.job_title,
+          period: `${e.start_date}${e.is_current ? ' – Present' : e.end_date ? ` – ${e.end_date}` : ''}`,
+          industry: e.industry || '',
+          highlights: e.summary,
+          anonymizedSummary: e.anonymized_summary || e.summary,
+        }));
+        const education = eduRows.map((e) => ({
+          institution: e.institution,
+          degree: [e.degree, e.major].filter(Boolean).join(' · '),
+          year: e.currently_pursuing ? 'In Progress' : e.end_date || e.start_date,
+        }));
+
+        const payloadCandidate = {
+          ...candidate,
+          candidateNumber: candidate.legacy_code,
+          fullName: candidate.full_name,
+          currentTitle: candidate.current_job_title,
+          location: candidate.current_location || candidate.city,
+          skills: candidate.skill_set,
+          summary: candidate.candidate_summary,
+          noticePeriod: candidate.notice_period,
+          currentSalary: candidate.current_salary,
+          expectedSalary: candidate.expected_salary,
+          salaryFrequency: candidate.salary_frequency || '',
+          workHistory,
+          education,
+        };
+
         res = await fetch(`/api/candidates/${candidate.id}/documents/${requiredSlot}`, {
           method: 'POST',
           headers: {
@@ -238,10 +297,10 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
           },
           body: JSON.stringify({
             autoGenerate: true,
-            candidate,
+            candidate: payloadCandidate,
             customization: {
               targetRole: job.title,
-              targetCompany: job.clientName,
+              targetCompany: clientName,
               useAnonymizedWorkHistory: isLeadJob,
               includeContactDetails: !isLeadJob,
             },
@@ -278,6 +337,7 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
           uploadedAt: data.uploadedAt,
         },
         systemGenerated: autoGenerate,
+        experienceCount,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to attach PDF.');
@@ -287,7 +347,10 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
   };
 
   const unqualifiedCandidates = candidates.filter(
-    (c) => c.candidateType !== 'Qualified' || !evaluateCandidateQualification(c).allQualified
+    (c) =>
+      c.candidate_type !== 'Qualified' &&
+      !c.qualified &&
+      !evaluateCandidateQualification(c, 0).allQualified
   );
   const missingCandidates = candidates.filter((c) => !getDocRef(c)?.fileName);
 
@@ -315,9 +378,9 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
             : interpolateTemplate(subjectDraft, {
                 candidate: cand,
                 job,
-                client,
+                clientName,
                 contactName: activeContactName,
-                attachedDocName: docRef.fileName,
+                attachedDocName: docRef?.fileName || `${requiredSlotLabel}.pdf`,
                 isLead: isLeadJob,
               });
         const resolvedBody =
@@ -326,27 +389,36 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
             : interpolateTemplate(bodyDraft, {
                 candidate: cand,
                 job,
-                client,
+                clientName,
                 contactName: activeContactName,
-                attachedDocName: docRef.fileName,
+                attachedDocName: docRef?.fileName || `${requiredSlotLabel}.pdf`,
                 isLead: isLeadJob,
               });
         return {
           candidate: cand,
           attachedDocType: requiredSlot,
-          attachedDocName: docRef.fileName,
-          attachedDocUrl: docRef.url,
+          attachedDocName: docRef?.fileName || `${requiredSlotLabel}.pdf`,
+          attachedDocUrl: docRef?.url || '',
           emailSubject: resolvedSubject,
           emailBody: resolvedBody,
         };
       });
 
+      const experienceCountByCandidateId: Record<string, number> = {};
+      for (const c of candidates) {
+        if (c.candidate_type === 'Qualified' || c.qualified) {
+          experienceCountByCandidateId[c.id] = 1;
+        }
+      }
+
       await submitCandidatesToJob({
         ownerId,
         job,
+        clientName,
         recipientEmail,
         emailTemplateId: selectedTemplateId,
         items,
+        experienceCountByCandidateId,
       });
       setSubmittedDone(true);
       onSubmitted();
@@ -390,10 +462,14 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
-              Submit {candidates.length === 1 ? primaryCandidate.fullName : `${candidates.length} Candidates`} to {job.title}
+              Submit{' '}
+              {candidates.length === 1
+                ? primaryCandidate.full_name
+                : `${candidates.length} Candidates`}{' '}
+              to {job.title}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              {job.clientName} · {job.jobType} · Required Attachment:{' '}
+              {clientName} · {job.job_type} · Required Attachment:{' '}
               <span className="font-semibold text-blue-700">{requiredSlotLabel} (PDF)</span>
             </p>
           </div>
@@ -414,17 +490,19 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
                 <div>
                   <p className="text-sm font-semibold text-emerald-900">
-                    Recorded {candidates.length} candidate submission{candidates.length > 1 ? 's' : ''} as Submitted
+                    Recorded {candidates.length} candidate application
+                    {candidates.length > 1 ? 's' : ''} as Submitted
                   </p>
                   <p className="text-xs text-emerald-800 mt-0.5">
-                    Candidate stage updated to Submitted and history logged on both the Job and Candidate profiles.
+                    Candidate stage updated to Submitted and relational Application record linked to{' '}
+                    {job.title}.
                   </p>
                 </div>
               </div>
 
               <div className="p-4 border border-slate-200 rounded-xl space-y-3 bg-slate-50/70">
                 <p className="text-xs font-semibold text-slate-900">
-                  Send Email & Attached {requiredSlotLabel} PDF(s)
+                  Send Email &amp; Attached {requiredSlotLabel} PDF(s)
                 </p>
                 <div className="flex flex-wrap items-center gap-2.5">
                   <a
@@ -450,11 +528,12 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                     return (
                       <div key={cand.id} className="flex items-center justify-between text-xs">
                         <span className="text-slate-700">
-                          {isLeadJob ? cand.candidateNumber : cand.fullName} — {docRef.fileName}
+                          {isLeadJob ? cand.legacy_code : cand.full_name} —{' '}
+                          {docRef?.fileName || 'Attached PDF'}
                         </span>
                         <button
                           type="button"
-                          onClick={() => handleDownloadAttachedPdf(cand)}
+                          onClick={() => void handleDownloadAttachedPdf(cand)}
                           className="text-blue-700 hover:text-blue-800 font-medium whitespace-nowrap"
                         >
                           Download PDF
@@ -472,18 +551,18 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                   <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                   <div>
                     <p className="font-semibold">
-                      Submission locked for {unqualifiedCandidates.map((c) => c.fullName).join(', ')}
+                      Submission locked for{' '}
+                      {unqualifiedCandidates.map((c) => c.full_name).join(', ')}
                     </p>
                     <p className="text-red-800 mt-0.5">{SUBMISSION_LOCK_TOOLTIP}</p>
                   </div>
                 </div>
               )}
 
-              {/* Required Attachment Verification per Candidate */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-semibold text-slate-900">
-                    Attached {requiredSlotLabel} Document ({job.jobType} Rule)
+                    Attached {requiredSlotLabel} Document ({job.job_type} Rule)
                   </label>
                   <span className="text-[11px] text-slate-500">
                     {isLeadJob
@@ -506,12 +585,12 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-slate-900">
-                            {cand.fullName}{' '}
+                            {cand.full_name}{' '}
                             <span className="font-mono-tabular font-normal text-slate-500">
-                              ({cand.candidateNumber})
+                              ({cand.legacy_code})
                             </span>
                           </div>
-                          {hasDoc ? (
+                          {hasDoc && docRef ? (
                             <div className="text-[11px] text-emerald-700 flex items-center gap-1 mt-0.5">
                               <FileText className="w-3 h-3" />
                               <span className="truncate max-w-[300px]">
@@ -520,7 +599,8 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                             </div>
                           ) : (
                             <div className="text-[11px] text-amber-800 mt-0.5">
-                              Missing {requiredSlotLabel} PDF — upload or auto-generate before submitting
+                              Missing {requiredSlotLabel} PDF — upload or auto-generate before
+                              submitting
                             </div>
                           )}
                         </div>
@@ -535,7 +615,9 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                             className="hidden"
                             onChange={(e) => {
                               const file = e.target.files?.[0];
-                              if (file) handleUploadOrGenerateForCandidate(cand, file, false);
+                              if (file) {
+                                void handleUploadOrGenerateForCandidate(cand, file, false);
+                              }
                               e.target.value = '';
                             }}
                           />
@@ -552,7 +634,9 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                             <button
                               type="button"
                               disabled={generatingId === cand.id}
-                              onClick={() => handleUploadOrGenerateForCandidate(cand, null, true)}
+                              onClick={() =>
+                                void handleUploadOrGenerateForCandidate(cand, null, true)
+                              }
                               className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 rounded hover:bg-blue-100 whitespace-nowrap"
                             >
                               {generatingId === cand.id ? (
@@ -570,11 +654,10 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                 </div>
               </div>
 
-              {/* Email Template & Customizable Copy */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-slate-200">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Predetermined Template ({job.jobType})
+                    Predetermined Template ({job.job_type})
                   </label>
                   <select
                     value={selectedTemplateId}
@@ -590,7 +673,7 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Client Recipient Contact & Email
+                    Client Recipient Contact &amp; Email
                   </label>
                   {clientContacts.length > 0 && (
                     <select
@@ -601,7 +684,7 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                         const chosen = clientContacts.find((c) => c.id === cId);
                         if (chosen) {
                           if (chosen.email) setRecipientEmail(chosen.email);
-                          applyTemplate(selectedTemplateId, chosen.fullName);
+                          applyTemplate(selectedTemplateId, chosen.full_name);
                         }
                       }}
                       className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg mb-2"
@@ -609,8 +692,8 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                       <option value="">Custom recipient...</option>
                       {clientContacts.map((cnt) => (
                         <option key={cnt.id} value={cnt.id}>
-                          {cnt.fullName}
-                          {cnt.jobTitle ? ` · ${cnt.jobTitle}` : ''}
+                          {cnt.full_name}
+                          {cnt.job_title ? ` · ${cnt.job_title}` : ''}
                           {cnt.email ? ` (${cnt.email})` : ''}
                         </option>
                       ))}
@@ -652,7 +735,8 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
                 />
                 {candidates.length > 1 && (
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Multi-candidate batch: placeholders like {'{{candidateName}}'} and {'{{attachedDocName}}'} personalize automatically per candidate submission record.
+                    Multi-candidate batch: placeholders like {'{{candidateName}}'} and{' '}
+                    {'{{attachedDocName}}'} personalize automatically per application record.
                   </p>
                 )}
               </div>
@@ -677,7 +761,11 @@ export const SubmitCandidatesModal: React.FC<SubmitCandidatesModalProps> = ({
             {!submittedDone && (
               <button
                 type="submit"
-                disabled={submitting || missingCandidates.length > 0 || unqualifiedCandidates.length > 0}
+                disabled={
+                  submitting ||
+                  missingCandidates.length > 0 ||
+                  unqualifiedCandidates.length > 0
+                }
                 title={unqualifiedCandidates.length > 0 ? SUBMISSION_LOCK_TOOLTIP : undefined}
                 className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
               >

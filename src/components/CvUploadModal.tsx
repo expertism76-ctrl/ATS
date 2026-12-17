@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   FileText,
@@ -14,6 +14,9 @@ import {
 } from 'lucide-react';
 import { auth } from '../firebase';
 import {
+  createApplicationRecord,
+  createCandidateEducationRecord,
+  createCandidateExperienceRecord,
   createCandidateRecord,
   updateCandidateAttachmentsAndFlags,
   type CandidateInput,
@@ -30,6 +33,7 @@ import {
   NOTICE_PERIOD_OPTIONS,
   type CandidateAttachment,
   type CandidateStage,
+  type Client,
   type Job,
   type NoticePeriodOption,
   type SalaryFrequencyOption,
@@ -38,9 +42,25 @@ import {
 interface CvUploadModalProps {
   ownerId: string;
   jobs: Job[];
+  clients?: Client[];
   initialMode?: 'file' | 'paste' | 'batch';
   onClose: () => void;
   onCandidateSaved: (candidateId: string, openResumeStudio?: boolean) => void;
+}
+
+interface ParsedWorkItem {
+  company: string;
+  role: string;
+  period: string;
+  industry: string;
+  highlights: string;
+  anonymizedSummary: string;
+}
+
+interface ParsedEducationItem {
+  institution: string;
+  degree: string;
+  year: string;
 }
 
 interface ParseResponse {
@@ -70,15 +90,8 @@ interface ParseResponse {
     summary: string;
     speculativePitch: string;
     skills: string[];
-    workHistory: {
-      company: string;
-      role: string;
-      period: string;
-      industry: string;
-      highlights: string;
-      anonymizedSummary: string;
-    }[];
-    education: { institution: string; degree: string; year: string }[];
+    workHistory: ParsedWorkItem[];
+    education: ParsedEducationItem[];
     certifications: string[];
     languages: string[];
   };
@@ -106,9 +119,138 @@ interface BulkQueueItem {
   error?: string;
 }
 
+function splitName(fullName: string): { first_name: string; last_name: string } {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  if (parts.length <= 1) return { first_name: parts[0] || '', last_name: '' };
+  return {
+    first_name: parts[0],
+    last_name: parts.slice(1).join(' '),
+  };
+}
+
+function parseNumericSuffix(raw: string): number {
+  const digits = raw.replace(/[^0-9.]/g, '');
+  const num = Number(digits);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function splitPeriodDates(period: string): {
+  start_date: string;
+  end_date: string;
+  is_current: boolean;
+} {
+  const cleaned = (period || '').trim();
+  if (!cleaned) return { start_date: '', end_date: '', is_current: false };
+  const parts = cleaned.split(/\s*[–—-]\s*|\s+to\s+/i);
+  const start_date = (parts[0] || '').trim();
+  const rawEnd = (parts[1] || '').trim();
+  const is_current = /present|current|now/i.test(rawEnd);
+  return {
+    start_date,
+    end_date: is_current ? '' : rawEnd,
+    is_current,
+  };
+}
+
+function mapParsedToCandidateInput(
+  raw: ParseResponse['candidate'],
+  extras: {
+    sourceFileName: string;
+    stage: CandidateStage;
+    attachments: CandidateAttachment[];
+  }
+): CandidateInput {
+  const { first_name, last_name } = splitName(raw.fullName || '');
+  const expectedSalaryNum = parseNumericSuffix(raw.desiredCompensation || '');
+  return {
+    legacy_code: raw.candidateNumber || '',
+    first_name,
+    last_name,
+    full_name: raw.fullName || '',
+    email: raw.email || '',
+    secondary_email: '',
+    phone: raw.secondPhone || '',
+    mobile: raw.whatsappPhone || '',
+    id_number: raw.idNumber || '',
+    passport_number: raw.passportNumber || '',
+    date_of_birth: raw.dateOfBirth || '',
+    citizenship: raw.citizenship || 'South African',
+    street: raw.suburb || '',
+    city: raw.city || '',
+    state_province: raw.state || '',
+    zip_code: '',
+    country: 'South Africa',
+    region: '',
+    municipality: '',
+    current_location: raw.location || [raw.city, raw.suburb].filter(Boolean).join(', '),
+    open_to_relocation: false,
+    current_employer: raw.workHistory?.[0]?.company || '',
+    current_job_title: raw.currentTitle || '',
+    experience_years: raw.yearsExperience || 0,
+    highest_qualification: raw.education?.[0]?.degree || '',
+    notice_period: raw.noticePeriod || '',
+    skill_set: Array.isArray(raw.skills) ? raw.skills : [],
+    top_technical_skills: (raw.skills || []).slice(0, 8).join(', '),
+    technologies_tools: (raw.skills || []).join(', '),
+    certifications: Array.isArray(raw.certifications) ? raw.certifications : [],
+    candidate_summary: raw.summary || '',
+    linkedin_url: raw.linkedinUrl || '',
+    sharepoint_url: raw.portfolioUrl || raw.githubUrl || '',
+    currency: 'ZAR',
+    current_salary: raw.currentSalary || 0,
+    expected_salary: expectedSalaryNum,
+    current_rate: 0,
+    expected_rate: 0,
+    rate_to_client: 0,
+    current_annual_package: 0,
+    current_benefits: '',
+    annual_leave_days: 0,
+    open_to_contract: false,
+    open_to_permanent: true,
+    candidate_status: 'New',
+    candidate_stage: extras.stage,
+    source: 'CV Upload',
+    origin: extras.sourceFileName,
+    is_active: true,
+    is_hot: false,
+    is_fresh: true,
+    is_unqualified: false,
+    reason_for_rejection: '',
+    rating: 0,
+    qualified: false,
+    technical_recruiter: '',
+    sent_to_recruitment_lead: false,
+    sent_to_technical_lead: false,
+    tl_approved: false,
+    rl_approved: false,
+    assignment_completed: false,
+    assignment_location: '',
+    tech_assignment: '',
+    ikm_tested: false,
+    ikm_1_subject: '',
+    ikm_1_score: '',
+    ikm_1_percentile: '',
+    ikm_2_subject: '',
+    ikm_2_score: '',
+    ikm_2_percentile: '',
+    speculative_pitch: raw.speculativePitch || '',
+    salary_frequency: raw.salaryFrequency || 'Per Month',
+    languages: Array.isArray(raw.languages) ? raw.languages : [],
+    source_file_name: extras.sourceFileName,
+    cv_parsed: true,
+    formatted_resume_generated: false,
+    candidate_summary_generated: false,
+    formatted_resume_doc: { ...EMPTY_DOC_REF },
+    candidate_summary_doc: { ...EMPTY_DOC_REF },
+    attachments: extras.attachments,
+    candidate_type: 'Unqualified',
+  };
+}
+
 export const CvUploadModal: React.FC<CvUploadModalProps> = ({
   ownerId,
   jobs,
+  clients = [],
   initialMode = 'file',
   onClose,
   onCandidateSaved,
@@ -127,19 +269,31 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
   const [dragActive, setDragActive] = useState(false);
 
   const [isParsing, setIsParsing] = useState(false);
-  const [parsePhase, setParsePhase] = useState<'waiting-server' | 'parsing' | 'saving' | null>(null);
+  const [parsePhase, setParsePhase] = useState<'waiting-server' | 'parsing' | 'saving' | null>(
+    null
+  );
   const [isSaving, setIsSaving] = useState(false);
-  const [apiStatus, setApiStatus] = useState<'checking' | 'ready' | 'starting' | 'error'>('checking');
+  const [apiStatus, setApiStatus] = useState<'checking' | 'ready' | 'starting' | 'error'>(
+    'checking'
+  );
   const [apiStatusNote, setApiStatusNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorStatusCode, setErrorStatusCode] = useState<number | null>(null);
   const [errorDetails, setErrorDetails] = useState<string | null>(null);
 
   const [parsedDraft, setParsedDraft] = useState<CandidateInput | null>(null);
+  const [parsedWorkHistory, setParsedWorkHistory] = useState<ParsedWorkItem[]>([]);
+  const [parsedEducation, setParsedEducation] = useState<ParsedEducationItem[]>([]);
   const [savedCandidateId, setSavedCandidateId] = useState<string | null>(null);
   const [skillsText, setSkillsText] = useState('');
 
   const MAX_CV_FILE_BYTES = 12 * 1024 * 1024;
+
+  const clientNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of clients) map.set(c.id, c.company_name);
+    return map;
+  }, [clients]);
 
   useEffect(() => {
     setMode(initialMode);
@@ -154,7 +308,9 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
       if (immediate?.ok) {
         if (immediate.geminiConfigured === false) {
           setApiStatus('error');
-          setApiStatusNote('Server is running, but GEMINI_API_KEY is not configured in Settings > Secrets.');
+          setApiStatusNote(
+            'Server is running, but GEMINI_API_KEY is not configured in Settings > Secrets.'
+          );
         } else {
           setApiStatus('ready');
           setApiStatusNote(null);
@@ -171,14 +327,18 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
           onWaiting: (attempt) => {
             if (!cancelled) {
               setApiStatus('starting');
-              setApiStatusNote(`Server is starting up — checking readiness (attempt ${attempt})...`);
+              setApiStatusNote(
+                `Server is starting up — checking readiness (attempt ${attempt})...`
+              );
             }
           },
         });
         if (cancelled) return;
         if (readyHealth.geminiConfigured === false) {
           setApiStatus('error');
-          setApiStatusNote('Server is running, but GEMINI_API_KEY is not configured in Settings > Secrets.');
+          setApiStatusNote(
+            'Server is running, but GEMINI_API_KEY is not configured in Settings > Secrets.'
+          );
         } else {
           setApiStatus('ready');
           setApiStatusNote(null);
@@ -186,10 +346,6 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
       } catch (err) {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : 'Unable to reach backend API.';
-        console.error('[CV Modal Readiness Check Failed]', {
-          statusCode: err instanceof ApiHttpError ? err.statusCode : 503,
-          message: msg,
-        });
         setApiStatus('error');
         setApiStatusNote(msg);
       }
@@ -199,6 +355,53 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
       cancelled = true;
     };
   }, []);
+
+  const persistRelationalChildren = async (
+    candidateId: string,
+    workItems: ParsedWorkItem[],
+    eduItems: ParsedEducationItem[]
+  ) => {
+    await Promise.all([
+      ...workItems.map((w) => {
+        const { start_date, end_date, is_current } = splitPeriodDates(w.period);
+        return createCandidateExperienceRecord(ownerId, {
+          candidate_id: candidateId,
+          job_title: w.role || '',
+          company: w.company || '',
+          start_date,
+          end_date,
+          is_current,
+          summary: w.highlights || '',
+          industry: w.industry || '',
+          anonymized_summary: w.anonymizedSummary || '',
+        });
+      }),
+      ...eduItems.map((ed) => {
+        const { start_date, end_date, is_current } = splitPeriodDates(ed.year);
+        return createCandidateEducationRecord(ownerId, {
+          candidate_id: candidateId,
+          degree: ed.degree || '',
+          major: '',
+          start_date,
+          end_date: end_date || start_date,
+          institution: ed.institution || '',
+          currently_pursuing: is_current,
+        });
+      }),
+    ]);
+
+    if (assignedJobId) {
+      const targetJob = jobs.find((j) => j.id === assignedJobId);
+      await createApplicationRecord(ownerId, {
+        job_id: assignedJobId,
+        candidate_id: candidateId,
+        stage: 'Sourced',
+        status: 'Active',
+        notes: 'Linked automatically during CV parsing',
+        client_id: targetJob?.client_id || null,
+      });
+    }
+  };
 
   const handleFileSelected = (file: File | null) => {
     if (!file) return;
@@ -212,6 +415,8 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
     setError(null);
     setErrorStatusCode(null);
     setParsedDraft(null);
+    setParsedWorkHistory([]);
+    setParsedEducation([]);
     setSavedCandidateId(null);
   };
 
@@ -269,12 +474,15 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
     );
   };
 
-  const sendParseRequest = async (idToken: string, assignedClientName: string): Promise<ParseResponse> => {
+  const sendParseRequest = async (
+    idToken: string,
+    assignedClientName: string
+  ): Promise<ParseResponse> => {
     let res: Response;
     if (mode === 'file' && selectedFile) {
       const formData = new FormData();
       formData.append('file', selectedFile);
-      formData.append('autoSave', String(autoSave));
+      formData.append('autoSave', 'false');
       formData.append('ownerId', ownerId);
       formData.append('stage', initialStage);
       formData.append('assignedJobId', assignedJobId);
@@ -295,7 +503,7 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
         body: JSON.stringify({
           textContent: pastedText,
           fileName: pastedFileName || 'Pasted_CV.txt',
-          autoSave,
+          autoSave: false,
           ownerId,
           stage: initialStage,
           assignedJobId,
@@ -311,7 +519,8 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
     idToken: string,
     candId: string,
     file: File,
-    draftPayload: CandidateInput
+    draftPayload: CandidateInput,
+    expCount: number
   ) => {
     const fd = new FormData();
     fd.append('file', file);
@@ -332,11 +541,14 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
         id: candId,
         ownerId,
         ...draftPayload,
+        created_at: null,
+        updated_at: null,
       },
       attachments: [attMeta],
       cvParsed: true,
-      sourceFileName: draftPayload.sourceFileName || file.name,
+      sourceFileName: draftPayload.source_file_name || file.name,
       activitySummary: `Saved "Original CV" attachment "${attMeta.fileName}"`,
+      experienceCount: expCount,
     });
     return [attMeta];
   };
@@ -359,7 +571,9 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
         pollIntervalMs: 1200,
         onWaiting: (attempt) => {
           setApiStatus('starting');
-          setApiStatusNote(`Server is starting up — waiting to start bulk CV parse (check ${attempt})...`);
+          setApiStatusNote(
+            `Server is starting up — waiting to start bulk CV parse (check ${attempt})...`
+          );
         },
       });
       setApiStatus('ready');
@@ -367,13 +581,16 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
 
       if (health.geminiConfigured === false) {
         throw new ApiHttpError({
-          message: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.',
+          message:
+            'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.',
           statusCode: 500,
           stage: 'config',
         });
       }
 
       const assignedJob = jobs.find((j) => j.id === assignedJobId);
+      const assignedClientName =
+        (assignedJob && clientNameById.get(assignedJob.client_id)) || '';
       const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
 
       for (const item of queuedItems) {
@@ -390,7 +607,7 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
           formData.append('ownerId', ownerId);
           formData.append('stage', initialStage);
           formData.append('assignedJobId', assignedJobId);
-          formData.append('assignedClientName', assignedJob?.clientName || '');
+          formData.append('assignedClientName', assignedClientName);
 
           const res = await fetch('/api/cv/parse', {
             method: 'POST',
@@ -415,31 +632,31 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
             )
           );
 
-          const draft: CandidateInput = {
-            ...data.candidate,
+          const draft = mapParsedToCandidateInput(data.candidate, {
             sourceFileName: data.extractedMeta?.fileName || item.file.name,
             stage: initialStage,
-            assignedJobId,
-            assignedClientName: assignedJob?.clientName || '',
-            recruiterNotes: '',
-            formattedResumeDoc: { ...EMPTY_DOC_REF },
-            candidateSummaryDoc: { ...EMPTY_DOC_REF },
-            candidateType: 'Unqualified',
-            cvParsed: true,
-            formattedResumeGenerated: false,
-            candidateSummaryGenerated: false,
             attachments: Array.isArray(data.attachments) ? data.attachments : [],
-          };
+          });
+          const workItems = Array.isArray(data.candidate.workHistory)
+            ? data.candidate.workHistory
+            : [];
+          const eduItems = Array.isArray(data.candidate.education)
+            ? data.candidate.education
+            : [];
 
-          const newId =
-            data.savedToDatabase && data.candidateId
-              ? data.candidateId
-              : await createCandidateRecord(ownerId, draft);
+          const newId = await createCandidateRecord(ownerId, draft, workItems.length);
+          await persistRelationalChildren(newId, workItems, eduItems);
 
           try {
-            await uploadOriginalCvAttachment(idToken, newId, item.file, draft);
+            await uploadOriginalCvAttachment(
+              idToken,
+              newId,
+              item.file,
+              draft,
+              workItems.length
+            );
           } catch {
-            // Non-fatal: candidate record is already saved in Firestore
+            // Non-fatal
           }
 
           setBulkQueue((prev) =>
@@ -448,18 +665,15 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                 ? {
                     ...row,
                     status: 'done',
-                    candidateName: draft.fullName || item.file.name,
+                    candidateName: draft.full_name || item.file.name,
                     candidateId: newId,
                   }
                 : row
             )
           );
         } catch (itemErr) {
-          const msg = itemErr instanceof Error ? itemErr.message : 'Failed to parse or save CV.';
-          console.error('[Bulk CV Item Failed]', {
-            fileName: item.file.name,
-            errorMessage: msg,
-          });
+          const msg =
+            itemErr instanceof Error ? itemErr.message : 'Failed to parse or save CV.';
           setBulkQueue((prev) =>
             prev.map((row) =>
               row.id === item.id ? { ...row, status: 'failed', error: msg } : row
@@ -487,7 +701,9 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
       return;
     }
     if (mode === 'file' && selectedFile && selectedFile.size > MAX_CV_FILE_BYTES) {
-      setError('File exceeds the 12 MB limit. Please upload a smaller PDF, DOCX, TXT, or image.');
+      setError(
+        'File exceeds the 12 MB limit. Please upload a smaller PDF, DOCX, TXT, or image.'
+      );
       setErrorStatusCode(413);
       return;
     }
@@ -497,7 +713,9 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
     }
 
     const targetFileName =
-      mode === 'file' ? selectedFile?.name || 'uploaded-cv' : pastedFileName || 'Pasted_CV.txt';
+      mode === 'file'
+        ? selectedFile?.name || 'uploaded-cv'
+        : pastedFileName || 'Pasted_CV.txt';
 
     setIsParsing(true);
     setParsePhase('waiting-server');
@@ -507,7 +725,9 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
         pollIntervalMs: 1200,
         onWaiting: (attempt) => {
           setApiStatus('starting');
-          setApiStatusNote(`Server is starting up — waiting to submit CV (check ${attempt})...`);
+          setApiStatusNote(
+            `Server is starting up — waiting to submit CV (check ${attempt})...`
+          );
         },
       });
       setApiStatus('ready');
@@ -515,7 +735,8 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
 
       if (health.geminiConfigured === false) {
         throw new ApiHttpError({
-          message: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.',
+          message:
+            'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.',
           statusCode: 500,
           stage: 'config',
         });
@@ -523,21 +744,25 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
 
       setParsePhase('parsing');
       const assignedJob = jobs.find((j) => j.id === assignedJobId);
+      const assignedClientName =
+        (assignedJob && clientNameById.get(assignedJob.client_id)) || '';
       const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
 
       let data: ParseResponse;
       try {
-        data = await sendParseRequest(idToken, assignedJob?.clientName || '');
+        data = await sendParseRequest(idToken, assignedClientName);
       } catch (firstErr) {
         if (firstErr instanceof ApiHttpError && firstErr.isServerStarting) {
           setParsePhase('waiting-server');
           setApiStatus('starting');
-          setApiStatusNote('Server restarted or warming up — waiting cleanly before retrying CV extraction...');
+          setApiStatusNote(
+            'Server restarted or warming up — waiting cleanly before retrying CV extraction...'
+          );
           await waitForApiReady({ maxWaitMs: 22000, pollIntervalMs: 1200 });
           setApiStatus('ready');
           setApiStatusNote(null);
           setParsePhase('parsing');
-          data = await sendParseRequest(idToken, assignedJob?.clientName || '');
+          data = await sendParseRequest(idToken, assignedClientName);
         } else {
           throw firstErr;
         }
@@ -551,56 +776,51 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
         });
       }
 
-      const draft: CandidateInput = {
-        ...data.candidate,
+      const workItems = Array.isArray(data.candidate.workHistory)
+        ? data.candidate.workHistory
+        : [];
+      const eduItems = Array.isArray(data.candidate.education)
+        ? data.candidate.education
+        : [];
+      const draft = mapParsedToCandidateInput(data.candidate, {
         sourceFileName: data.extractedMeta?.fileName || targetFileName,
         stage: initialStage,
-        assignedJobId,
-        assignedClientName: assignedJob?.clientName || '',
-        recruiterNotes: '',
-        formattedResumeDoc: { ...EMPTY_DOC_REF },
-        candidateSummaryDoc: { ...EMPTY_DOC_REF },
-        candidateType: 'Unqualified',
-        cvParsed: true,
-        formattedResumeGenerated: false,
-        candidateSummaryGenerated: false,
         attachments: Array.isArray(data.attachments) ? data.attachments : [],
-      };
+      });
 
       setParsedDraft(draft);
-      setSkillsText(draft.skills.join(', '));
+      setParsedWorkHistory(workItems);
+      setParsedEducation(eduItems);
+      setSkillsText(draft.skill_set.join(', '));
 
-      if (data.savedToDatabase && data.candidateId) {
-        setSavedCandidateId(data.candidateId);
-      } else if (autoSave) {
+      if (autoSave) {
         setParsePhase('saving');
         try {
-          const newId = await createCandidateRecord(ownerId, draft);
+          const newId = await createCandidateRecord(ownerId, draft, workItems.length);
+          await persistRelationalChildren(newId, workItems, eduItems);
           if (mode === 'file' && selectedFile) {
-            const savedAtts = await uploadOriginalCvAttachment(idToken, newId, selectedFile, draft);
+            const savedAtts = await uploadOriginalCvAttachment(
+              idToken,
+              newId,
+              selectedFile,
+              draft,
+              workItems.length
+            );
             setParsedDraft((prev) => (prev ? { ...prev, attachments: savedAtts } : prev));
           }
           setSavedCandidateId(newId);
         } catch (dbErr) {
           const dbMessage =
-            dbErr instanceof Error ? dbErr.message : 'Failed to save parsed candidate to database.';
+            dbErr instanceof Error
+              ? dbErr.message
+              : 'Failed to save parsed candidate to database.';
           setError(`CV parsed, but database auto-population failed: ${dbMessage}`);
         }
       }
     } catch (err) {
       const statusCode = err instanceof ApiHttpError ? err.statusCode : 500;
-      const stage = err instanceof ApiHttpError ? err.stage || 'cv-parse' : 'cv-parse';
       const details = err instanceof ApiHttpError ? err.details : undefined;
       const message = err instanceof Error ? err.message : 'Unable to parse CV.';
-
-      console.error('[CV Parse Failed]', {
-        mode,
-        fileName: targetFileName,
-        statusCode,
-        stage,
-        errorMessage: message,
-        details,
-      });
 
       setErrorStatusCode(statusCode);
       setErrorDetails(details || null);
@@ -613,6 +833,10 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
 
   const handleManualSave = async (openResumeAfter = false) => {
     if (!parsedDraft) return;
+    if (savedCandidateId) {
+      onCandidateSaved(savedCandidateId, openResumeAfter);
+      return;
+    }
     setIsSaving(true);
     setError(null);
     setErrorStatusCode(null);
@@ -623,16 +847,27 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
         .filter(Boolean);
       const draftWithSkills: CandidateInput = {
         ...parsedDraft,
-        skills: normalizedSkills,
-        cvParsed: true,
+        skill_set: normalizedSkills,
+        cv_parsed: true,
       };
-      const id = await createCandidateRecord(ownerId, draftWithSkills);
+      const id = await createCandidateRecord(
+        ownerId,
+        draftWithSkills,
+        parsedWorkHistory.length
+      );
+      await persistRelationalChildren(id, parsedWorkHistory, parsedEducation);
       if (mode === 'file' && selectedFile) {
         try {
           const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-          await uploadOriginalCvAttachment(idToken, id, selectedFile, draftWithSkills);
+          await uploadOriginalCvAttachment(
+            idToken,
+            id,
+            selectedFile,
+            draftWithSkills,
+            parsedWorkHistory.length
+          );
         } catch {
-          // Non-fatal: candidate record was still saved
+          // Non-fatal
         }
       }
       setSavedCandidateId(id);
@@ -660,10 +895,13 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
-              {mode === 'batch' ? 'Bulk Upload & Parse CVs' : 'Upload & Parse Candidate CV'}
+              {mode === 'batch'
+                ? 'Bulk Upload & Parse CVs'
+                : 'Upload & Parse Candidate CV'}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Extracts profile, SA compliance, Rand salary, candidate number, and anonymized AI marketing summaries.
+              Extracts profile, SA compliance, Rand salary, experience/education tables, and AI
+              marketing summaries.
             </p>
           </div>
           <button
@@ -704,7 +942,9 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                       setMode('file');
                     }}
                     className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      mode === 'file' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                      mode === 'file'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     Single CV
@@ -717,7 +957,9 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                       setMode('batch');
                     }}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      mode === 'batch' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                      mode === 'batch'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     <Files className="w-3.5 h-3.5" />
@@ -731,7 +973,9 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                       setMode('paste');
                     }}
                     className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      mode === 'paste' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                      mode === 'paste'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     Paste CV Text
@@ -841,7 +1085,8 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                       Drop multiple CVs here or click to select files
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Processes one CV at a time (PDF, DOCX, TXT, images up to 12 MB each) and saves directly to Firestore.
+                      Processes one CV at a time and creates normalized candidate, experience,
+                      and education records.
                     </p>
                   </div>
 
@@ -849,7 +1094,8 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                     <div className="border border-slate-200 rounded-xl overflow-hidden">
                       <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-xs">
                         <span className="font-semibold text-slate-800 font-mono-tabular">
-                          Queue ({bulkQueue.length}) · {bulkDoneCount} done · {bulkFailedCount} failed · {bulkQueuedCount} queued
+                          Queue ({bulkQueue.length}) · {bulkDoneCount} done · {bulkFailedCount}{' '}
+                          failed · {bulkQueuedCount} queued
                         </span>
                         <div className="flex items-center gap-2">
                           {bulkFailedCount > 0 && !isBulkRunning && (
@@ -874,20 +1120,31 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                       </div>
                       <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
                         {bulkQueue.map((item) => (
-                          <div key={item.id} className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+                          <div
+                            key={item.id}
+                            className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+                          >
                             <div className="flex items-center gap-2.5 min-w-0">
                               <FileText className="w-4 h-4 text-slate-400 shrink-0" />
                               <div className="min-w-0">
-                                <p className="font-medium text-slate-900 truncate">{item.file.name}</p>
+                                <p className="font-medium text-slate-900 truncate">
+                                  {item.file.name}
+                                </p>
                                 {item.candidateName && item.candidateName !== item.file.name && (
-                                  <p className="text-slate-500 truncate">Candidate: {item.candidateName}</p>
+                                  <p className="text-slate-500 truncate">
+                                    Candidate: {item.candidateName}
+                                  </p>
                                 )}
-                                {item.error && <p className="text-rose-600 truncate">{item.error}</p>}
+                                {item.error && (
+                                  <p className="text-rose-600 truncate">{item.error}</p>
+                                )}
                               </div>
                             </div>
                             <div className="flex items-center gap-3 shrink-0">
                               {item.status === 'queued' && (
-                                <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">Queued</span>
+                                <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
+                                  Queued
+                                </span>
                               )}
                               {item.status === 'parsing' && (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-medium">
@@ -905,18 +1162,22 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                                 </span>
                               )}
                               {item.status === 'failed' && (
-                                <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-medium">Failed</span>
+                                <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-medium">
+                                  Failed
+                                </span>
                               )}
-                              {!isBulkRunning && item.status !== 'parsing' && item.status !== 'saving' && (
-                                <button
-                                  type="button"
-                                  onClick={() => removeBulkItem(item.id)}
-                                  aria-label={`Remove ${item.file.name}`}
-                                  className="text-slate-400 hover:text-slate-700 p-1"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              )}
+                              {!isBulkRunning &&
+                                item.status !== 'parsing' &&
+                                item.status !== 'saving' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => removeBulkItem(item.id)}
+                                    aria-label={`Remove ${item.file.name}`}
+                                    className="text-slate-400 hover:text-slate-700 p-1"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                             </div>
                           </div>
                         ))}
@@ -958,19 +1219,22 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Assign to Job (Optional)
+                    Create Application for Job (Optional)
                   </label>
                   <select
                     value={assignedJobId}
                     onChange={(e) => setAssignedJobId(e.target.value)}
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   >
-                    <option value="">-- Unassigned (General Pool) --</option>
-                    {jobs.map((j) => (
-                      <option key={j.id} value={j.id}>
-                        {j.title} {j.clientName ? `(${j.clientName})` : ''}
-                      </option>
-                    ))}
+                    <option value="">-- General Pool (No Application) --</option>
+                    {jobs.map((j) => {
+                      const cName = clientNameById.get(j.client_id);
+                      return (
+                        <option key={j.id} value={j.id}>
+                          {j.title} {cName ? `(${cName})` : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
                 <div>
@@ -1003,7 +1267,8 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                       CV successfully parsed &amp; extracted!
                     </p>
                     <p className="text-xs text-emerald-700 mt-0.5">
-                      Review extracted candidate details below before opening the Resume Studio.
+                      Extracted {parsedWorkHistory.length} experience role(s) and{' '}
+                      {parsedEducation.length} education record(s).
                     </p>
                   </div>
                 </div>
@@ -1016,56 +1281,80 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Full Name
+                  </label>
                   <input
                     type="text"
-                    value={parsedDraft.fullName}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, fullName: e.target.value })}
+                    value={parsedDraft.full_name}
+                    onChange={(e) =>
+                      setParsedDraft({ ...parsedDraft, full_name: e.target.value })
+                    }
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Current Title / Role</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Current Title / Role
+                  </label>
                   <input
                     type="text"
-                    value={parsedDraft.currentTitle}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, currentTitle: e.target.value })}
+                    value={parsedDraft.current_job_title}
+                    onChange={(e) =>
+                      setParsedDraft({ ...parsedDraft, current_job_title: e.target.value })
+                    }
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Email Address</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Email Address
+                  </label>
                   <input
                     type="email"
                     value={parsedDraft.email}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, email: e.target.value })}
+                    onChange={(e) =>
+                      setParsedDraft({ ...parsedDraft, email: e.target.value })
+                    }
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">WhatsApp / Phone</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Mobile / WhatsApp
+                  </label>
                   <input
                     type="text"
-                    value={parsedDraft.whatsappPhone}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, whatsappPhone: e.target.value })}
+                    value={parsedDraft.mobile}
+                    onChange={(e) =>
+                      setParsedDraft({ ...parsedDraft, mobile: e.target.value })
+                    }
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Location (City, Suburb)</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Location (City, Suburb)
+                  </label>
                   <input
                     type="text"
-                    value={parsedDraft.location}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, location: e.target.value })}
+                    value={parsedDraft.current_location}
+                    onChange={(e) =>
+                      setParsedDraft({ ...parsedDraft, current_location: e.target.value })
+                    }
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Citizenship</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Citizenship
+                  </label>
                   <input
                     type="text"
                     value={parsedDraft.citizenship}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, citizenship: e.target.value })}
+                    onChange={(e) =>
+                      setParsedDraft({ ...parsedDraft, citizenship: e.target.value })
+                    }
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   />
                   {isNonSaCitizen && (
@@ -1075,39 +1364,61 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                   )}
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">ID Number / Passport</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    ID Number / Passport
+                  </label>
                   <input
                     type="text"
-                    value={parsedDraft.idNumber || parsedDraft.passportNumber}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, idNumber: e.target.value })}
+                    value={parsedDraft.id_number || parsedDraft.passport_number}
+                    onChange={(e) =>
+                      setParsedDraft({ ...parsedDraft, id_number: e.target.value })
+                    }
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Notice Period</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Notice Period
+                  </label>
                   <select
-                    value={parsedDraft.noticePeriod}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, noticePeriod: e.target.value as NoticePeriodOption })}
+                    value={parsedDraft.notice_period}
+                    onChange={(e) =>
+                      setParsedDraft({
+                        ...parsedDraft,
+                        notice_period: e.target.value as NoticePeriodOption,
+                      })
+                    }
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   >
                     {NOTICE_PERIOD_OPTIONS.map((opt) => (
-                      <option key={opt} value={opt}>{opt}</option>
+                      <option key={opt} value={opt}>
+                        {opt || 'Select notice period...'}
+                      </option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Current Monthly Salary (ZAR)</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Current Monthly Salary (ZAR)
+                  </label>
                   <input
                     type="number"
-                    value={parsedDraft.currentSalary}
-                    onChange={(e) => setParsedDraft({ ...parsedDraft, currentSalary: Number(e.target.value) || 0 })}
+                    value={parsedDraft.current_salary}
+                    onChange={(e) =>
+                      setParsedDraft({
+                        ...parsedDraft,
+                        current_salary: Number(e.target.value) || 0,
+                      })
+                    }
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Skills (comma-separated)</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Skills (comma-separated)
+                </label>
                 <input
                   type="text"
                   value={skillsText}
@@ -1117,11 +1428,15 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Professional Summary</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Professional Summary
+                </label>
                 <textarea
                   rows={3}
-                  value={parsedDraft.summary}
-                  onChange={(e) => setParsedDraft({ ...parsedDraft, summary: e.target.value })}
+                  value={parsedDraft.candidate_summary}
+                  onChange={(e) =>
+                    setParsedDraft({ ...parsedDraft, candidate_summary: e.target.value })
+                  }
                   className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                 />
               </div>
@@ -1155,6 +1470,8 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                 type="button"
                 onClick={() => {
                   setParsedDraft(null);
+                  setParsedWorkHistory([]);
+                  setParsedEducation([]);
                   setSavedCandidateId(null);
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors"
@@ -1166,22 +1483,28 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                 <button
                   type="button"
                   disabled={isSaving}
-                  onClick={() => handleManualSave(false)}
+                  onClick={() => void handleManualSave(false)}
                   className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-50 transition-colors"
                 >
-                  {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin mx-auto" /> : 'Save & Close'}
+                  {isSaving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin mx-auto" />
+                  ) : savedCandidateId ? (
+                    'Close'
+                  ) : (
+                    'Save & Close'
+                  )}
                 </button>
                 <button
                   type="button"
                   disabled={isSaving}
-                  onClick={() => handleManualSave(true)}
+                  onClick={() => void handleManualSave(true)}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm disabled:opacity-50 transition-colors"
                 >
                   {isSaving ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin mx-auto" />
                   ) : (
                     <>
-                      <span>Save &amp; Open Resume Studio</span>
+                      <span>Open in Resume Studio</span>
                       <ArrowRight className="w-3.5 h-3.5" />
                     </>
                   )}
@@ -1194,10 +1517,10 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                 {mode === 'batch'
                   ? `${bulkQueue.length} file(s) in queue (${bulkDoneCount} completed)`
                   : selectedFile
-                  ? `Selected: ${selectedFile.name}`
-                  : mode === 'paste'
-                  ? 'Pasted text mode active'
-                  : 'No file selected'}
+                    ? `Selected: ${selectedFile.name}`
+                    : mode === 'paste'
+                      ? 'Pasted text mode active'
+                      : 'No file selected'}
               </div>
               <div className="flex items-center gap-2.5">
                 <button
@@ -1211,8 +1534,11 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                 {mode === 'batch' ? (
                   <button
                     type="button"
-                    disabled={isBulkRunning || bulkQueue.filter((i) => i.status === 'queued').length === 0}
-                    onClick={handleStartBulkUpload}
+                    disabled={
+                      isBulkRunning ||
+                      bulkQueue.filter((i) => i.status === 'queued').length === 0
+                    }
+                    onClick={() => void handleStartBulkUpload()}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm disabled:opacity-50 transition-colors"
                   >
                     {isBulkRunning ? (
@@ -1223,15 +1549,21 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                     ) : (
                       <>
                         <Play className="w-3.5 h-3.5" />
-                        <span>Run Bulk Parse ({bulkQueue.filter((i) => i.status === 'queued').length})</span>
+                        <span>
+                          Run Bulk Parse ({bulkQueue.filter((i) => i.status === 'queued').length})
+                        </span>
                       </>
                     )}
                   </button>
                 ) : (
                   <button
                     type="button"
-                    disabled={isParsing || (mode === 'file' && !selectedFile) || (mode === 'paste' && !pastedText.trim())}
-                    onClick={handleParseCv}
+                    disabled={
+                      isParsing ||
+                      (mode === 'file' && !selectedFile) ||
+                      (mode === 'paste' && !pastedText.trim())
+                    }
+                    onClick={() => void handleParseCv()}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm disabled:opacity-50 transition-colors"
                   >
                     {isParsing ? (
@@ -1241,8 +1573,8 @@ export const CvUploadModal: React.FC<CvUploadModalProps> = ({
                           {parsePhase === 'waiting-server'
                             ? 'Warming Backend...'
                             : parsePhase === 'saving'
-                            ? 'Saving Candidate...'
-                            : 'Extracting CV...'}
+                              ? 'Saving Candidate...'
+                              : 'Extracting CV...'}
                         </span>
                       </>
                     ) : (
