@@ -54,6 +54,7 @@ import {
   fetchSubmissionsPage,
   fetchUpcomingFollowUps,
   fetchWorkspaceMetrics,
+  isMissingIndexError,
   normalizeCandidateRecord,
   normalizeContactRecord,
   normalizeDocumentTemplateRecord,
@@ -350,14 +351,16 @@ export default function App() {
   const refreshMetricsAndOverview = useCallback(async () => {
     if (!uid) return;
     try {
-      const [nextMetrics, nextFollowUps] = await Promise.all([
+      const [metricsRes, followUpsRes] = await Promise.allSettled([
         fetchWorkspaceMetrics(uid),
         fetchUpcomingFollowUps(uid, 5),
       ]);
-      setMetrics(nextMetrics);
-      setUpcomingFollowUps(nextFollowUps);
-    } catch {
-      // Errors surfaced cleanly by firestoreService
+      if (metricsRes.status === 'fulfilled') {
+        setMetrics(metricsRes.value);
+      }
+      if (followUpsRes.status === 'fulfilled') {
+        setUpcomingFollowUps(followUpsRes.value);
+      }
     } finally {
       setDataLoading(false);
     }
@@ -374,11 +377,11 @@ export default function App() {
           setClearStatusMessage('Cleared previous database records. Your workspace is clean.');
           setTimeout(() => setClearStatusMessage(null), 5000);
         }
-        if (!cancelled) {
-          await refreshMetricsAndOverview();
-        }
       } catch {
-        if (!cancelled) setDataLoading(false);
+        // Never allow workspace sentinel errors to block loading workspace data
+      }
+      if (!cancelled) {
+        await refreshMetricsAndOverview();
       }
     })();
     return () => {
@@ -386,10 +389,17 @@ export default function App() {
     };
   }, [authReady, uid, refreshMetricsAndOverview]);
 
+  useEffect(() => {
+    if (!authReady || !uid || activeTab !== 'overview') return;
+    void refreshMetricsAndOverview();
+  }, [authReady, uid, activeTab, refreshMetricsAndOverview]);
+
   // Active-tab-scoped real-time listener for Overview recent activities (max 15 docs)
   useEffect(() => {
     if (!authReady || !uid || activeTab !== 'overview') return;
-    const unsubActivities = onSnapshot(
+    let active = true;
+    let unsubFallback: (() => void) | null = null;
+    const unsubPrimary = onSnapshot(
       query(
         collection(db, 'activities'),
         where('ownerId', '==', uid),
@@ -398,11 +408,34 @@ export default function App() {
         limit(15)
       ),
       (snap) => {
+        if (!active) return;
         setActivities(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Activity, 'id'>) })));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'activities')
+      (err) => {
+        if (!active) return;
+        if (isMissingIndexError(err)) {
+          unsubFallback = onSnapshot(
+            query(collection(db, 'activities'), where('ownerId', '==', uid), limit(150)),
+            (snap) => {
+              if (!active) return;
+              const rows = snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<Activity, 'id'>) }))
+                .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt) || a.id.localeCompare(b.id))
+                .slice(0, 15);
+              setActivities(rows);
+            },
+            (fallbackErr) => handleFirestoreError(fallbackErr, OperationType.LIST, 'activities')
+          );
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, 'activities');
+      }
     );
-    return unsubActivities;
+    return () => {
+      active = false;
+      unsubPrimary();
+      unsubFallback?.();
+    };
   }, [authReady, uid, activeTab]);
 
   // Active-tab-scoped real-time listener for Candidates page 1 (server-sorted, 25 docs)
@@ -422,9 +455,12 @@ export default function App() {
       limit(DEFAULT_PAGE_SIZE + 1)
     );
 
-    const unsubCandidates = onSnapshot(
+    let active = true;
+    let unsubFallback: (() => void) | null = null;
+    const unsubPrimary = onSnapshot(
       query(collection(db, 'candidates'), ...constraints),
       (snap) => {
+        if (!active) return;
         const hasMore = snap.docs.length > DEFAULT_PAGE_SIZE;
         const pageDocs = hasMore ? snap.docs.slice(0, DEFAULT_PAGE_SIZE) : snap.docs;
         setCandidatesPage1(
@@ -436,9 +472,47 @@ export default function App() {
         }
         setDataLoading(false);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'candidates')
+      (err) => {
+        if (!active) return;
+        if (isMissingIndexError(err)) {
+          unsubFallback = onSnapshot(
+            query(collection(db, 'candidates'), where('ownerId', '==', uid), limit(500)),
+            (snap) => {
+              if (!active) return;
+              const docsById = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+              const filtered = snap.docs
+                .map((d) => {
+                  docsById.set(d.id, d);
+                  return normalizeCandidateRecord(d.id, d.data() as Record<string, unknown>);
+                })
+                .filter((c) => candidateStageFilter === 'All' || c.stage === candidateStageFilter)
+                .sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt) || a.id.localeCompare(b.id));
+              const hasMore = filtered.length > DEFAULT_PAGE_SIZE;
+              const pageItems = filtered.slice(0, DEFAULT_PAGE_SIZE);
+              setCandidatesPage1(pageItems);
+              if (!candidatesHasExtraRef.current) {
+                const last = pageItems.length > 0 ? pageItems[pageItems.length - 1] : null;
+                setCandidatesCursor(last ? docsById.get(last.id) ?? null : null);
+                setCandidatesHasMore(hasMore);
+              }
+              setDataLoading(false);
+            },
+            (fallbackErr) => {
+              setDataLoading(false);
+              handleFirestoreError(fallbackErr, OperationType.LIST, 'candidates');
+            }
+          );
+          return;
+        }
+        setDataLoading(false);
+        handleFirestoreError(err, OperationType.LIST, 'candidates');
+      }
     );
-    return unsubCandidates;
+    return () => {
+      active = false;
+      unsubPrimary();
+      unsubFallback?.();
+    };
   }, [authReady, uid, activeTab, candidateStageFilter]);
 
   // Active-tab-scoped real-time listener for Jobs page 1 (server-sorted, 25 docs)
@@ -460,9 +534,12 @@ export default function App() {
       limit(DEFAULT_PAGE_SIZE + 1)
     );
 
-    const unsubJobs = onSnapshot(
+    let active = true;
+    let unsubFallback: (() => void) | null = null;
+    const unsubPrimary = onSnapshot(
       query(collection(db, 'jobs'), ...constraints),
       (snap) => {
+        if (!active) return;
         const hasMore = snap.docs.length > DEFAULT_PAGE_SIZE;
         const pageDocs = hasMore ? snap.docs.slice(0, DEFAULT_PAGE_SIZE) : snap.docs;
         setJobsPage1(pageDocs.map((d) => normalizeJobRecord(d.id, d.data() as Record<string, unknown>)));
@@ -472,9 +549,51 @@ export default function App() {
         }
         setDataLoading(false);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'jobs')
+      (err) => {
+        if (!active) return;
+        if (isMissingIndexError(err)) {
+          unsubFallback = onSnapshot(
+            query(collection(db, 'jobs'), where('ownerId', '==', uid), limit(500)),
+            (snap) => {
+              if (!active) return;
+              const docsById = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+              const filtered = snap.docs
+                .map((d) => {
+                  docsById.set(d.id, d);
+                  return normalizeJobRecord(d.id, d.data() as Record<string, unknown>);
+                })
+                .filter(
+                  (j) =>
+                    (jobStatusFilter === 'All' || j.status === jobStatusFilter) &&
+                    (jobTypeFilter === 'All' || j.jobType === jobTypeFilter)
+                )
+                .sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt) || a.id.localeCompare(b.id));
+              const hasMore = filtered.length > DEFAULT_PAGE_SIZE;
+              const pageItems = filtered.slice(0, DEFAULT_PAGE_SIZE);
+              setJobsPage1(pageItems);
+              if (!jobsHasExtraRef.current) {
+                const last = pageItems.length > 0 ? pageItems[pageItems.length - 1] : null;
+                setJobsCursor(last ? docsById.get(last.id) ?? null : null);
+                setJobsHasMore(hasMore);
+              }
+              setDataLoading(false);
+            },
+            (fallbackErr) => {
+              setDataLoading(false);
+              handleFirestoreError(fallbackErr, OperationType.LIST, 'jobs');
+            }
+          );
+          return;
+        }
+        setDataLoading(false);
+        handleFirestoreError(err, OperationType.LIST, 'jobs');
+      }
     );
-    return unsubJobs;
+    return () => {
+      active = false;
+      unsubPrimary();
+      unsubFallback?.();
+    };
   }, [authReady, uid, activeTab, jobStatusFilter, jobTypeFilter]);
 
   // Active-tab-scoped real-time listener for Clients page 1 (server-sorted, 25 docs)
@@ -494,9 +613,12 @@ export default function App() {
       limit(DEFAULT_PAGE_SIZE + 1)
     );
 
-    const unsubClients = onSnapshot(
+    let active = true;
+    let unsubFallback: (() => void) | null = null;
+    const unsubPrimary = onSnapshot(
       query(collection(db, 'clients'), ...constraints),
       (snap) => {
+        if (!active) return;
         const hasMore = snap.docs.length > DEFAULT_PAGE_SIZE;
         const pageDocs = hasMore ? snap.docs.slice(0, DEFAULT_PAGE_SIZE) : snap.docs;
         setClientsPage1(pageDocs.map((d) => ({ id: d.id, ...(d.data() as Omit<Client, 'id'>) })));
@@ -506,9 +628,47 @@ export default function App() {
         }
         setDataLoading(false);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'clients')
+      (err) => {
+        if (!active) return;
+        if (isMissingIndexError(err)) {
+          unsubFallback = onSnapshot(
+            query(collection(db, 'clients'), where('ownerId', '==', uid), limit(500)),
+            (snap) => {
+              if (!active) return;
+              const docsById = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+              const filtered = snap.docs
+                .map((d) => {
+                  docsById.set(d.id, d);
+                  return { id: d.id, ...(d.data() as Omit<Client, 'id'>) };
+                })
+                .filter((c) => clientTypeFilter === 'All' || c.relationshipType === clientTypeFilter)
+                .sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt) || a.id.localeCompare(b.id));
+              const hasMore = filtered.length > DEFAULT_PAGE_SIZE;
+              const pageItems = filtered.slice(0, DEFAULT_PAGE_SIZE);
+              setClientsPage1(pageItems);
+              if (!clientsHasExtraRef.current) {
+                const last = pageItems.length > 0 ? pageItems[pageItems.length - 1] : null;
+                setClientsCursor(last ? docsById.get(last.id) ?? null : null);
+                setClientsHasMore(hasMore);
+              }
+              setDataLoading(false);
+            },
+            (fallbackErr) => {
+              setDataLoading(false);
+              handleFirestoreError(fallbackErr, OperationType.LIST, 'clients');
+            }
+          );
+          return;
+        }
+        setDataLoading(false);
+        handleFirestoreError(err, OperationType.LIST, 'clients');
+      }
     );
-    return unsubClients;
+    return () => {
+      active = false;
+      unsubPrimary();
+      unsubFallback?.();
+    };
   }, [authReady, uid, activeTab, clientTypeFilter]);
 
   // Active-tab-scoped real-time listener for Contacts page 1 (server-sorted by fullName, 25 docs)
@@ -528,9 +688,12 @@ export default function App() {
       limit(DEFAULT_PAGE_SIZE + 1)
     );
 
-    const unsubContacts = onSnapshot(
+    let active = true;
+    let unsubFallback: (() => void) | null = null;
+    const unsubPrimary = onSnapshot(
       query(collection(db, 'contacts'), ...constraints),
       (snap) => {
+        if (!active) return;
         const hasMore = snap.docs.length > DEFAULT_PAGE_SIZE;
         const pageDocs = hasMore ? snap.docs.slice(0, DEFAULT_PAGE_SIZE) : snap.docs;
         setContactsPage1(
@@ -542,9 +705,47 @@ export default function App() {
         }
         setDataLoading(false);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'contacts')
+      (err) => {
+        if (!active) return;
+        if (isMissingIndexError(err)) {
+          unsubFallback = onSnapshot(
+            query(collection(db, 'contacts'), where('ownerId', '==', uid), limit(500)),
+            (snap) => {
+              if (!active) return;
+              const docsById = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+              const filtered = snap.docs
+                .map((d) => {
+                  docsById.set(d.id, d);
+                  return normalizeContactRecord(d.id, d.data() as Record<string, unknown>);
+                })
+                .filter((cnt) => contactClientFilter === 'All' || cnt.clientId === contactClientFilter)
+                .sort((a, b) => a.fullName.localeCompare(b.fullName) || a.id.localeCompare(b.id));
+              const hasMore = filtered.length > DEFAULT_PAGE_SIZE;
+              const pageItems = filtered.slice(0, DEFAULT_PAGE_SIZE);
+              setContactsPage1(pageItems);
+              if (!contactsHasExtraRef.current) {
+                const last = pageItems.length > 0 ? pageItems[pageItems.length - 1] : null;
+                setContactsCursor(last ? docsById.get(last.id) ?? null : null);
+                setContactsHasMore(hasMore);
+              }
+              setDataLoading(false);
+            },
+            (fallbackErr) => {
+              setDataLoading(false);
+              handleFirestoreError(fallbackErr, OperationType.LIST, 'contacts');
+            }
+          );
+          return;
+        }
+        setDataLoading(false);
+        handleFirestoreError(err, OperationType.LIST, 'contacts');
+      }
     );
-    return unsubContacts;
+    return () => {
+      active = false;
+      unsubPrimary();
+      unsubFallback?.();
+    };
   }, [authReady, uid, activeTab, contactClientFilter]);
 
   // Submissions listener only while on Jobs tab or viewing Candidate/Job drawers
@@ -552,7 +753,9 @@ export default function App() {
     activeTab === 'jobs' || Boolean(workspaceJobId) || editingCandidate !== undefined;
   useEffect(() => {
     if (!authReady || !uid || !needsSubmissionsLive) return;
-    const unsubSubmissions = onSnapshot(
+    let active = true;
+    let unsubFallback: (() => void) | null = null;
+    const unsubPrimary = onSnapshot(
       query(
         collection(db, 'submissions'),
         where('ownerId', '==', uid),
@@ -561,11 +764,34 @@ export default function App() {
         limit(DEFAULT_PAGE_SIZE)
       ),
       (snap) => {
+        if (!active) return;
         setSubmissions(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Submission, 'id'>) })));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'submissions')
+      (err) => {
+        if (!active) return;
+        if (isMissingIndexError(err)) {
+          unsubFallback = onSnapshot(
+            query(collection(db, 'submissions'), where('ownerId', '==', uid), limit(250)),
+            (snap) => {
+              if (!active) return;
+              const rows = snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<Submission, 'id'>) }))
+                .sort((a, b) => toMillis(b.submittedAt) - toMillis(a.submittedAt) || a.id.localeCompare(b.id))
+                .slice(0, DEFAULT_PAGE_SIZE);
+              setSubmissions(rows);
+            },
+            (fallbackErr) => handleFirestoreError(fallbackErr, OperationType.LIST, 'submissions')
+          );
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, 'submissions');
+      }
     );
-    return unsubSubmissions;
+    return () => {
+      active = false;
+      unsubPrimary();
+      unsubFallback?.();
+    };
   }, [authReady, uid, needsSubmissionsLive]);
 
   // Email Templates listener only when Templates modal, Submission modal, or Job drawer is open
@@ -573,7 +799,9 @@ export default function App() {
     showEmailTemplatesModal || Boolean(directSubmission) || Boolean(workspaceJobId);
   useEffect(() => {
     if (!authReady || !uid || !needsEmailTemplatesLive) return;
-    const unsubTemplates = onSnapshot(
+    let active = true;
+    let unsubFallback: (() => void) | null = null;
+    const unsubPrimary = onSnapshot(
       query(
         collection(db, 'emailTemplates'),
         where('ownerId', '==', uid),
@@ -582,17 +810,42 @@ export default function App() {
         limit(50)
       ),
       (snap) => {
+        if (!active) return;
         setEmailTemplates(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EmailTemplate, 'id'>) })));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'emailTemplates')
+      (err) => {
+        if (!active) return;
+        if (isMissingIndexError(err)) {
+          unsubFallback = onSnapshot(
+            query(collection(db, 'emailTemplates'), where('ownerId', '==', uid), limit(100)),
+            (snap) => {
+              if (!active) return;
+              const rows = snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<EmailTemplate, 'id'>) }))
+                .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+                .slice(0, 50);
+              setEmailTemplates(rows);
+            },
+            (fallbackErr) => handleFirestoreError(fallbackErr, OperationType.LIST, 'emailTemplates')
+          );
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, 'emailTemplates');
+      }
     );
-    return unsubTemplates;
+    return () => {
+      active = false;
+      unsubPrimary();
+      unsubFallback?.();
+    };
   }, [authReady, uid, needsEmailTemplatesLive]);
 
   // Document Templates listener only while on Document Studio tab
   useEffect(() => {
     if (!authReady || !uid || activeTab !== 'resume') return;
-    const unsubDocTemplates = onSnapshot(
+    let active = true;
+    let unsubFallback: (() => void) | null = null;
+    const unsubPrimary = onSnapshot(
       query(
         collection(db, 'documentTemplates'),
         where('ownerId', '==', uid),
@@ -601,14 +854,37 @@ export default function App() {
         limit(30)
       ),
       (snap) => {
+        if (!active) return;
         const rows = snap.docs
           .map((d) => normalizeDocumentTemplateRecord(d.id, d.data() as Record<string, unknown>))
           .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name));
         setDocumentTemplates(rows);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'documentTemplates')
+      (err) => {
+        if (!active) return;
+        if (isMissingIndexError(err)) {
+          unsubFallback = onSnapshot(
+            query(collection(db, 'documentTemplates'), where('ownerId', '==', uid), limit(100)),
+            (snap) => {
+              if (!active) return;
+              const rows = snap.docs
+                .map((d) => normalizeDocumentTemplateRecord(d.id, d.data() as Record<string, unknown>))
+                .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name))
+                .slice(0, 30);
+              setDocumentTemplates(rows);
+            },
+            (fallbackErr) => handleFirestoreError(fallbackErr, OperationType.LIST, 'documentTemplates')
+          );
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, 'documentTemplates');
+      }
     );
-    return unsubDocTemplates;
+    return () => {
+      active = false;
+      unsubPrimary();
+      unsubFallback?.();
+    };
   }, [authReady, uid, activeTab]);
 
   // On-demand hydration of secondary dropdown/modal datasets without keeping idle listeners open
@@ -684,7 +960,7 @@ export default function App() {
         );
       }
       if (tasks.length > 0) {
-        await Promise.all(tasks);
+        await Promise.allSettled(tasks);
       }
     };
 
@@ -999,7 +1275,7 @@ export default function App() {
     setImportModalMode(mode);
     setCrmCsvEntityHint(entityHint);
     if (uid) {
-      void Promise.all([
+      void Promise.allSettled([
         clientsPage1.length === 0
           ? fetchClientsPage(uid, { pageSize: 100 }).then((r) => setClientsPage1(r.items))
           : Promise.resolve(),
@@ -2874,6 +3150,9 @@ export default function App() {
           initialAssetUrl={talentHubInitialAssetUrl}
           blockedPostMessageNotice={blockedPostMessageNotice}
           onClearPostMessageNotice={() => setBlockedPostMessageNotice(null)}
+          onImported={() => {
+            void refreshMetricsAndOverview();
+          }}
           onClose={() => {
             setShowTalentHubImportModal(false);
             setImportModalMode('talent_hub');

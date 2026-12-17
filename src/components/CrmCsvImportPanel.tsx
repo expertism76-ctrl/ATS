@@ -45,6 +45,7 @@ interface CrmCsvImportPanelProps {
     emailTemplates: EmailTemplate[];
   };
   onImportingChange?: (importing: boolean) => void;
+  onImported?: () => void;
   onClose: () => void;
 }
 
@@ -61,6 +62,7 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
   initialEntityHint = null,
   existing,
   onImportingChange,
+  onImported,
   onClose,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -231,6 +233,7 @@ export const CrmCsvImportPanel: React.FC<CrmCsvImportPanelProps> = ({
         onProgress: (prog) => setImportProgress(prog),
       });
       setSummary(result);
+      onImported?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unexpected failure while importing CSV records.');
     } finally {

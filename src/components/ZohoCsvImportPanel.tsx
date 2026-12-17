@@ -25,6 +25,7 @@ interface ZohoCsvImportPanelProps {
   ownerId: string;
   existingCandidates: Candidate[];
   onImportingChange?: (importing: boolean) => void;
+  onImported?: () => void;
   onClose: () => void;
 }
 
@@ -40,6 +41,7 @@ export const ZohoCsvImportPanel: React.FC<ZohoCsvImportPanelProps> = ({
   ownerId,
   existingCandidates,
   onImportingChange,
+  onImported,
   onClose,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -120,6 +122,7 @@ export const ZohoCsvImportPanel: React.FC<ZohoCsvImportPanelProps> = ({
         onProgress: (prog) => setImportProgress(prog),
       });
       setSummary(result);
+      onImported?.();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Unexpected failure while importing Zoho candidates.'

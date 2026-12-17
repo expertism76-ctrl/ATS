@@ -67,6 +67,40 @@ import {
   SUBMISSION_LOCK_TOOLTIP,
 } from '../utils/candidateQualification';
 
+export function isMissingIndexError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return typeof error === 'string' && /requires an index|failed[-_ ]precondition/i.test(error);
+  }
+  const code = 'code' in error ? String((error as { code?: unknown }).code || '') : '';
+  const message = 'message' in error ? String((error as { message?: unknown }).message || '') : '';
+  return (
+    code === 'failed-precondition' ||
+    /requires an index|failed[-_ ]precondition/i.test(message)
+  );
+}
+
+function timestampToMillis(ts: unknown): number {
+  if (!ts) return 0;
+  if (typeof ts === 'number') return ts;
+  if (
+    typeof ts === 'object' &&
+    ts !== null &&
+    'toMillis' in ts &&
+    typeof (ts as { toMillis: () => number }).toMillis === 'function'
+  ) {
+    return (ts as { toMillis: () => number }).toMillis();
+  }
+  if (
+    typeof ts === 'object' &&
+    ts !== null &&
+    'seconds' in ts &&
+    typeof (ts as { seconds: number }).seconds === 'number'
+  ) {
+    return (ts as { seconds: number }).seconds * 1000;
+  }
+  return 0;
+}
+
 function clamp(str: string | undefined, max: number): string {
   return (str ?? '').trim().slice(0, max);
 }
@@ -1062,15 +1096,29 @@ export async function ensureInitialDatabaseClearOnce(ownerId: string): Promise<b
     if (snap.exists() && snap.data()?.cleared20261209 === true) {
       return false;
     }
-    await clearAllDatabaseContent(ownerId);
+
+    // Preserve any existing or imported records on newly connected Firebase projects.
+    const existingChecks = await Promise.all([
+      getDocs(query(collection(db, 'candidates'), where('ownerId', '==', ownerId), limit(1))),
+      getDocs(query(collection(db, 'clients'), where('ownerId', '==', ownerId), limit(1))),
+      getDocs(query(collection(db, 'jobs'), where('ownerId', '==', ownerId), limit(1))),
+      getDocs(query(collection(db, 'contacts'), where('ownerId', '==', ownerId), limit(1))),
+    ]);
+    const hasExistingData = existingChecks.some((colSnap) => !colSnap.empty);
+
+    if (!hasExistingData) {
+      await clearAllDatabaseContent(ownerId);
+    }
+
     await setDoc(metaRef, {
       ownerId,
       cleared20261209: true,
       updatedAt: serverTimestamp(),
     });
-    return true;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `workspaceMeta/${ownerId}`);
+    return !hasExistingData;
+  } catch {
+    // Non-fatal: missing workspaceMeta rules or transient read errors must never block dashboard loading.
+    return false;
   }
 }
 
@@ -2089,120 +2137,226 @@ export interface WorkspaceMetrics {
 
 export async function fetchWorkspaceMetrics(ownerId: string): Promise<WorkspaceMetrics> {
   try {
+    // Single-field ownerId counts never require composite indexes and always succeed on new projects.
     const [
       candTotalSnap,
-      candSourcedSnap,
-      candScreeningSnap,
-      candSubmittedSnap,
-      candInterviewingSnap,
-      candOfferSnap,
-      candPlacedSnap,
-      candArchivedSnap,
       jobTotalSnap,
-      jobLiveSnap,
-      jobLeadSnap,
-      jobOpenSnap,
-      jobInterviewSnap,
-      jobOfferSnap,
-      clientAllAggSnap,
-      clientInactiveAggSnap,
-      clientLeadAggSnap,
+      clientTotalSnap,
       contactsTotalSnap,
       submissionsTotalSnap,
     ] = await Promise.all([
       getCountFromServer(query(collection(db, 'candidates'), where('ownerId', '==', ownerId))),
-      getCountFromServer(
-        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Sourced'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Screening'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Submitted'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Interviewing'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Offer'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Placed'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Archived'))
-      ),
       getCountFromServer(query(collection(db, 'jobs'), where('ownerId', '==', ownerId))),
-      getCountFromServer(
-        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('jobType', '==', 'Live Job'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('jobType', '==', 'Lead'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('status', '==', 'Open'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('status', '==', 'Interviewing'))
-      ),
-      getCountFromServer(
-        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('status', '==', 'Offer Pending'))
-      ),
-      getAggregateFromServer(query(collection(db, 'clients'), where('ownerId', '==', ownerId)), {
-        totalCount: count(),
-        totalValue: sum('estimatedDealValue'),
-      }),
-      getAggregateFromServer(
-        query(collection(db, 'clients'), where('ownerId', '==', ownerId), where('pipelineStage', '==', 'Inactive')),
-        { inactiveValue: sum('estimatedDealValue') }
-      ),
-      getAggregateFromServer(
-        query(collection(db, 'clients'), where('ownerId', '==', ownerId), where('relationshipType', '==', 'Lead')),
-        { leadCount: count(), leadValue: sum('estimatedDealValue') }
-      ),
+      getCountFromServer(query(collection(db, 'clients'), where('ownerId', '==', ownerId))),
       getCountFromServer(query(collection(db, 'contacts'), where('ownerId', '==', ownerId))),
       getCountFromServer(query(collection(db, 'submissions'), where('ownerId', '==', ownerId))),
     ]);
 
     const totalCandidates = candTotalSnap.data().count;
-    const archivedCount = candArchivedSnap.data().count;
-    const activeCandidates = Math.max(0, totalCandidates - archivedCount);
-    const stageCounts: Record<CandidateStage, number> = {
-      Sourced: candSourcedSnap.data().count,
-      Screening: candScreeningSnap.data().count,
-      Submitted: candSubmittedSnap.data().count,
-      Interviewing: candInterviewingSnap.data().count,
-      Offer: candOfferSnap.data().count,
-      Placed: candPlacedSnap.data().count,
-      Archived: archivedCount,
-    };
-    const totalClients = clientAllAggSnap.data().totalCount;
-    const leadsCount = clientLeadAggSnap.data().leadCount;
-    const totalBookValue = Math.max(
-      0,
-      Number(clientAllAggSnap.data().totalValue || 0) -
-        Number(clientInactiveAggSnap.data().inactiveValue || 0)
-    );
+    const totalJobs = jobTotalSnap.data().count;
+    const totalClients = clientTotalSnap.data().count;
+    const totalContacts = contactsTotalSnap.data().count;
+    const totalSubmissions = submissionsTotalSnap.data().count;
 
-    return {
-      totalCandidates,
-      activeCandidates,
-      stageCounts,
-      totalJobs: jobTotalSnap.data().count,
-      openJobs: jobOpenSnap.data().count + jobInterviewSnap.data().count + jobOfferSnap.data().count,
-      liveJobs: jobLiveSnap.data().count,
-      leadJobs: jobLeadSnap.data().count,
-      totalClients,
-      customersCount: Math.max(0, totalClients - leadsCount),
-      leadsCount,
-      totalBookValue,
-      leadPipelineValue: Number(clientLeadAggSnap.data().leadValue || 0),
-      totalContacts: contactsTotalSnap.data().count,
-      totalSubmissions: submissionsTotalSnap.data().count,
-    };
+    try {
+      const [
+        candSourcedSnap,
+        candScreeningSnap,
+        candSubmittedSnap,
+        candInterviewingSnap,
+        candOfferSnap,
+        candPlacedSnap,
+        candArchivedSnap,
+        jobLiveSnap,
+        jobLeadSnap,
+        jobOpenSnap,
+        jobInterviewSnap,
+        jobOfferSnap,
+        clientAllAggSnap,
+        clientInactiveAggSnap,
+        clientLeadAggSnap,
+      ] = await Promise.all([
+        getCountFromServer(
+          query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Sourced'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Screening'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Submitted'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Interviewing'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Offer'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Placed'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Archived'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('jobType', '==', 'Live Job'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('jobType', '==', 'Lead'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('status', '==', 'Open'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('status', '==', 'Interviewing'))
+        ),
+        getCountFromServer(
+          query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('status', '==', 'Offer Pending'))
+        ),
+        getAggregateFromServer(query(collection(db, 'clients'), where('ownerId', '==', ownerId)), {
+          totalValue: sum('estimatedDealValue'),
+        }),
+        getAggregateFromServer(
+          query(collection(db, 'clients'), where('ownerId', '==', ownerId), where('pipelineStage', '==', 'Inactive')),
+          { inactiveValue: sum('estimatedDealValue') }
+        ),
+        getAggregateFromServer(
+          query(collection(db, 'clients'), where('ownerId', '==', ownerId), where('relationshipType', '==', 'Lead')),
+          { leadCount: count(), leadValue: sum('estimatedDealValue') }
+        ),
+      ]);
+
+      const archivedCount = candArchivedSnap.data().count;
+      const activeCandidates = Math.max(0, totalCandidates - archivedCount);
+      const stageCounts: Record<CandidateStage, number> = {
+        Sourced: candSourcedSnap.data().count,
+        Screening: candScreeningSnap.data().count,
+        Submitted: candSubmittedSnap.data().count,
+        Interviewing: candInterviewingSnap.data().count,
+        Offer: candOfferSnap.data().count,
+        Placed: candPlacedSnap.data().count,
+        Archived: archivedCount,
+      };
+      const leadsCount = clientLeadAggSnap.data().leadCount;
+      const totalBookValue = Math.max(
+        0,
+        Number(clientAllAggSnap.data().totalValue || 0) -
+          Number(clientInactiveAggSnap.data().inactiveValue || 0)
+      );
+
+      return {
+        totalCandidates,
+        activeCandidates,
+        stageCounts,
+        totalJobs,
+        openJobs: jobOpenSnap.data().count + jobInterviewSnap.data().count + jobOfferSnap.data().count,
+        liveJobs: jobLiveSnap.data().count,
+        leadJobs: jobLeadSnap.data().count,
+        totalClients,
+        customersCount: Math.max(0, totalClients - leadsCount),
+        leadsCount,
+        totalBookValue,
+        leadPipelineValue: Number(clientLeadAggSnap.data().leadValue || 0),
+        totalContacts,
+        totalSubmissions,
+      };
+    } catch (aggError) {
+      if (!isMissingIndexError(aggError)) {
+        throw aggError;
+      }
+
+      // Composite indexes not deployed yet on this Firebase project: fall back to bounded single-field queries.
+      const [candDocsSnap, jobDocsSnap, clientDocsSnap] = await Promise.all([
+        getDocs(query(collection(db, 'candidates'), where('ownerId', '==', ownerId), limit(500))),
+        getDocs(query(collection(db, 'jobs'), where('ownerId', '==', ownerId), limit(500))),
+        getDocs(query(collection(db, 'clients'), where('ownerId', '==', ownerId), limit(500))),
+      ]);
+
+      const stageCounts: Record<CandidateStage, number> = {
+        Sourced: 0,
+        Screening: 0,
+        Submitted: 0,
+        Interviewing: 0,
+        Offer: 0,
+        Placed: 0,
+        Archived: 0,
+      };
+      for (const d of candDocsSnap.docs) {
+        const rawStage = String(d.data()?.stage || 'Sourced');
+        const stage = (rawStage === 'Client Submitted' ? 'Submitted' : rawStage) as CandidateStage;
+        if (stage in stageCounts) {
+          stageCounts[stage] += 1;
+        }
+      }
+
+      let liveJobs = 0;
+      let leadJobs = 0;
+      let openJobs = 0;
+      for (const d of jobDocsSnap.docs) {
+        const data = d.data();
+        if (data?.jobType === 'Lead') {
+          leadJobs += 1;
+        } else {
+          liveJobs += 1;
+        }
+        if (data?.status === 'Open' || data?.status === 'Interviewing' || data?.status === 'Offer Pending') {
+          openJobs += 1;
+        }
+      }
+
+      let leadsCount = 0;
+      let totalBookValue = 0;
+      let leadPipelineValue = 0;
+      for (const d of clientDocsSnap.docs) {
+        const data = d.data();
+        const dealValue = Math.max(0, Number(data?.estimatedDealValue) || 0);
+        if (data?.relationshipType === 'Lead') {
+          leadsCount += 1;
+          leadPipelineValue += dealValue;
+        }
+        if (data?.pipelineStage !== 'Inactive') {
+          totalBookValue += dealValue;
+        }
+      }
+
+      return {
+        totalCandidates,
+        activeCandidates: Math.max(0, totalCandidates - stageCounts.Archived),
+        stageCounts,
+        totalJobs,
+        openJobs,
+        liveJobs,
+        leadJobs,
+        totalClients,
+        customersCount: Math.max(0, totalClients - leadsCount),
+        leadsCount,
+        totalBookValue,
+        leadPipelineValue,
+        totalContacts,
+        totalSubmissions,
+      };
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'workspace-metrics');
   }
+}
+
+function sliceFallbackPage<T extends { id: string }>(
+  sortedItems: T[],
+  docsById: Map<string, QueryDocumentSnapshot<DocumentData>>,
+  pageSize: number,
+  cursor?: QueryDocumentSnapshot<DocumentData> | null
+): PaginatedResult<T> {
+  const startIndex = cursor
+    ? Math.max(0, sortedItems.findIndex((item) => item.id === cursor.id) + 1)
+    : 0;
+  const sliced = sortedItems.slice(startIndex, startIndex + pageSize);
+  const hasMore = startIndex + pageSize < sortedItems.length;
+  const lastItem = sliced.length > 0 ? sliced[sliced.length - 1] : null;
+  return {
+    items: sliced,
+    lastDoc: lastItem ? docsById.get(lastItem.id) ?? cursor ?? null : cursor ?? null,
+    hasMore,
+  };
 }
 
 export async function fetchCandidatesPage(
@@ -2234,6 +2388,28 @@ export async function fetchCandidatesPage(
       hasMore,
     };
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'candidates'), where('ownerId', '==', ownerId), limit(500))
+        );
+        const docsById = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+        const items = snap.docs
+          .map((d) => {
+            docsById.set(d.id, d);
+            return normalizeCandidateRecord(d.id, d.data() as Record<string, unknown>);
+          })
+          .filter((c) => !options?.stageFilter || options.stageFilter === 'All' || c.stage === options.stageFilter)
+          .sort(
+            (a, b) =>
+              timestampToMillis(b.updatedAt) - timestampToMillis(a.updatedAt) ||
+              a.id.localeCompare(b.id)
+          );
+        return sliceFallbackPage(items, docsById, pageSize, options?.cursor);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'candidates');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'candidates');
   }
 }
@@ -2270,6 +2446,36 @@ export async function fetchJobsPage(
       hasMore,
     };
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'jobs'), where('ownerId', '==', ownerId), limit(500))
+        );
+        const docsById = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+        const items = snap.docs
+          .map((d) => {
+            docsById.set(d.id, d);
+            return normalizeJobRecord(d.id, d.data() as Record<string, unknown>);
+          })
+          .filter((j) => {
+            if (options?.statusFilter && options.statusFilter !== 'All' && j.status !== options.statusFilter) {
+              return false;
+            }
+            if (options?.jobTypeFilter && options.jobTypeFilter !== 'All' && j.jobType !== options.jobTypeFilter) {
+              return false;
+            }
+            return true;
+          })
+          .sort(
+            (a, b) =>
+              timestampToMillis(b.updatedAt) - timestampToMillis(a.updatedAt) ||
+              a.id.localeCompare(b.id)
+          );
+        return sliceFallbackPage(items, docsById, pageSize, options?.cursor);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'jobs');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'jobs');
   }
 }
@@ -2303,6 +2509,33 @@ export async function fetchClientsPage(
       hasMore,
     };
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'clients'), where('ownerId', '==', ownerId), limit(500))
+        );
+        const docsById = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+        const items = snap.docs
+          .map((d) => {
+            docsById.set(d.id, d);
+            return { id: d.id, ...(d.data() as Omit<Client, 'id'>) };
+          })
+          .filter(
+            (c) =>
+              !options?.relationshipTypeFilter ||
+              options.relationshipTypeFilter === 'All' ||
+              c.relationshipType === options.relationshipTypeFilter
+          )
+          .sort(
+            (a, b) =>
+              timestampToMillis(b.updatedAt) - timestampToMillis(a.updatedAt) ||
+              a.id.localeCompare(b.id)
+          );
+        return sliceFallbackPage(items, docsById, pageSize, options?.cursor);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'clients');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'clients');
   }
 }
@@ -2336,6 +2569,29 @@ export async function fetchContactsPage(
       hasMore,
     };
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'contacts'), where('ownerId', '==', ownerId), limit(500))
+        );
+        const docsById = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+        const items = snap.docs
+          .map((d) => {
+            docsById.set(d.id, d);
+            return normalizeContactRecord(d.id, d.data() as Record<string, unknown>);
+          })
+          .filter(
+            (cnt) =>
+              !options?.clientIdFilter ||
+              options.clientIdFilter === 'All' ||
+              cnt.clientId === options.clientIdFilter
+          )
+          .sort((a, b) => a.fullName.localeCompare(b.fullName) || a.id.localeCompare(b.id));
+        return sliceFallbackPage(items, docsById, pageSize, options?.cursor);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'contacts');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'contacts');
   }
 }
@@ -2368,6 +2624,27 @@ export async function fetchSubmissionsPage(
       hasMore,
     };
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'submissions'), where('ownerId', '==', ownerId), limit(500))
+        );
+        const docsById = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+        const items = snap.docs
+          .map((d) => {
+            docsById.set(d.id, d);
+            return { id: d.id, ...(d.data() as Omit<Submission, 'id'>) };
+          })
+          .sort(
+            (a, b) =>
+              timestampToMillis(b.submittedAt) - timestampToMillis(a.submittedAt) ||
+              a.id.localeCompare(b.id)
+          );
+        return sliceFallbackPage(items, docsById, pageSize, options?.cursor);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'submissions');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'submissions');
   }
 }
@@ -2385,6 +2662,23 @@ export async function fetchRecentActivities(ownerId: string, maxItems = 20): Pro
     );
     return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Activity, 'id'>) }));
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'activities'), where('ownerId', '==', ownerId), limit(150))
+        );
+        return snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Activity, 'id'>) }))
+          .sort(
+            (a, b) =>
+              timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt) ||
+              a.id.localeCompare(b.id)
+          )
+          .slice(0, maxItems);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'activities');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'activities');
   }
 }
@@ -2406,6 +2700,20 @@ export async function fetchUpcomingFollowUps(ownerId: string, maxItems = 5): Pro
       .filter((c) => c.pipelineStage !== 'Inactive')
       .slice(0, maxItems);
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'clients'), where('ownerId', '==', ownerId), limit(250))
+        );
+        return snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Client, 'id'>) }))
+          .filter((c) => Boolean(c.nextFollowUp) && c.pipelineStage !== 'Inactive')
+          .sort((a, b) => a.nextFollowUp.localeCompare(b.nextFollowUp) || a.id.localeCompare(b.id))
+          .slice(0, maxItems);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'clients');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'clients');
   }
 }
@@ -2423,6 +2731,19 @@ export async function fetchEmailTemplatesOnce(ownerId: string): Promise<EmailTem
     );
     return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EmailTemplate, 'id'>) }));
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'emailTemplates'), where('ownerId', '==', ownerId), limit(100))
+        );
+        return snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<EmailTemplate, 'id'>) }))
+          .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+          .slice(0, 50);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'emailTemplates');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'emailTemplates');
   }
 }
@@ -2442,6 +2763,19 @@ export async function fetchDocumentTemplatesOnce(ownerId: string): Promise<Docum
       .map((d) => normalizeDocumentTemplateRecord(d.id, d.data() as Record<string, unknown>))
       .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name));
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'documentTemplates'), where('ownerId', '==', ownerId), limit(100))
+        );
+        return snap.docs
+          .map((d) => normalizeDocumentTemplateRecord(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name))
+          .slice(0, 50);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'documentTemplates');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'documentTemplates');
   }
 }

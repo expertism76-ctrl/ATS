@@ -61,6 +61,7 @@ interface TalentHubImportModalProps {
   initialAssetUrl?: string | null;
   blockedPostMessageNotice?: string | null;
   onClearPostMessageNotice?: () => void;
+  onImported?: () => void;
   onClose: () => void;
 }
 
@@ -78,6 +79,7 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
   initialAssetUrl,
   blockedPostMessageNotice,
   onClearPostMessageNotice,
+  onImported,
   onClose,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -265,6 +267,7 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
         onProgress: (progress) => setImportProgress(progress),
       });
       setImportSummary(summary);
+      onImported?.();
     } catch (err) {
       setValidationError(
         err instanceof Error ? err.message : 'Unexpected failure while importing Talent Hub records.'
@@ -358,6 +361,7 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
             ownerId={ownerId}
             existingCandidates={existing.candidates}
             onImportingChange={setZohoImporting}
+            onImported={onImported}
             onClose={onClose}
           />
         ) : importMode === 'crm_csv' ? (
@@ -366,6 +370,7 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
             initialEntityHint={initialCsvEntityHint}
             existing={existing}
             onImportingChange={setCrmCsvImporting}
+            onImported={onImported}
             onClose={onClose}
           />
         ) : (
