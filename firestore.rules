@@ -25,11 +25,8 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isAdmin() {
-      return isVerifiedUser() && (
-        request.auth.token.email == 'expertism76@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+    function isOwner(ownerId) {
+      return isVerifiedUser() && ownerId == request.auth.uid;
     }
 
     function isBoundedStringList(listVal, maxItems) {
@@ -363,7 +360,10 @@ service cloud.firestore {
         data.includeEducation is bool &&
         data.includeCertificationsSection is bool &&
         data.includeRecruiterNotes is bool &&
-        isBoundedStringList(data.sectionOrder, 8) &&
+        data.sectionOrder is list &&
+        data.sectionOrder.size() >= 1 &&
+        data.sectionOrder.size() <= 6 &&
+        data.sectionOrder.hasOnly(['recruiter_notes', 'summary', 'skills', 'experience', 'education', 'certifications']) &&
         isValidSectionTitles(data.sectionTitles) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -390,32 +390,50 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function ownsJobAfter(jobId) {
+      return existsAfter(/databases/$(database)/documents/jobs/$(jobId)) &&
+        getAfter(/databases/$(database)/documents/jobs/$(jobId)).data.ownerId == request.auth.uid;
+    }
+
+    function ownsClientAfter(clientId) {
+      return existsAfter(/databases/$(database)/documents/clients/$(clientId)) &&
+        getAfter(/databases/$(database)/documents/clients/$(clientId)).data.ownerId == request.auth.uid;
+    }
+
+    function ownsQualifiedCandidateAfter(candidateId) {
+      return existsAfter(/databases/$(database)/documents/candidates/$(candidateId)) &&
+        getAfter(/databases/$(database)/documents/candidates/$(candidateId)).data.ownerId == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/candidates/$(candidateId)).data.candidateType == 'Qualified';
+    }
+
     match /admins/{adminId} {
-      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
-      allow list, create, update, delete: if false;
+      allow read, write: if false;
     }
 
     match /candidates/{candidateId} {
-      allow get: if isSignedIn() && isValidId(candidateId) && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(candidateId) && isOwner(existing().ownerId);
+      allow list: if isOwner(existing().ownerId);
       allow create: if isVerifiedUser() &&
         isValidId(candidateId) &&
         isValidCandidate(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        (incoming().assignedJobId == '' || exists(/databases/$(database)/documents/jobs/$(incoming().assignedJobId)));
+        (incoming().assignedJobId == '' || ownsJobAfter(incoming().assignedJobId));
       allow update: if isVerifiedUser() &&
         isValidId(candidateId) &&
         isValidCandidate(incoming()) &&
-        (existing().ownerId == request.auth.uid || isAdmin()) &&
-        (existing().stage != 'Archived' || isAdmin()) &&
+        existing().ownerId == request.auth.uid &&
+        existing().stage != 'Archived' &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        (incoming().assignedJobId == '' || incoming().assignedJobId == existing().assignedJobId || exists(/databases/$(database)/documents/jobs/$(incoming().assignedJobId))) &&
         (
-          isAdmin() ||
+          incoming().assignedJobId == '' ||
+          incoming().assignedJobId == existing().assignedJobId ||
+          ownsJobAfter(incoming().assignedJobId)
+        ) &&
+        (
           incoming().diff(existing()).affectedKeys().hasOnly(['stage', 'assignedJobId', 'assignedClientName', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['formattedResumeDoc', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['candidateSummaryDoc', 'updatedAt']) ||
@@ -434,30 +452,29 @@ service cloud.firestore {
             'recruiterNotes', 'formattedResumeDoc', 'candidateSummaryDoc', 'updatedAt'
           ])
         );
-      allow delete: if isVerifiedUser() && isValidId(candidateId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow delete: if isValidId(candidateId) && isOwner(existing().ownerId);
     }
 
     match /jobs/{jobId} {
-      allow get: if isSignedIn() && isValidId(jobId) && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(jobId) && isOwner(existing().ownerId);
+      allow list: if isOwner(existing().ownerId);
       allow create: if isVerifiedUser() &&
         isValidId(jobId) &&
         isValidJob(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        exists(/databases/$(database)/documents/clients/$(incoming().clientId));
+        ownsClientAfter(incoming().clientId);
       allow update: if isVerifiedUser() &&
         isValidId(jobId) &&
         isValidJob(incoming()) &&
-        (existing().ownerId == request.auth.uid || isAdmin()) &&
-        (existing().status != 'Archived' || isAdmin()) &&
+        existing().ownerId == request.auth.uid &&
+        existing().status != 'Archived' &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        (incoming().clientId == existing().clientId || exists(/databases/$(database)/documents/clients/$(incoming().clientId))) &&
+        (incoming().clientId == existing().clientId || ownsClientAfter(incoming().clientId)) &&
         (
-          isAdmin() ||
           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'priority', 'jobType', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'title', 'jobType', 'clientId', 'clientName', 'department', 'location',
@@ -465,12 +482,12 @@ service cloud.firestore {
             'priority', 'description', 'requiredSkills', 'updatedAt'
           ])
         );
-      allow delete: if isVerifiedUser() && isValidId(jobId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow delete: if isValidId(jobId) && isOwner(existing().ownerId);
     }
 
     match /clients/{clientId} {
-      allow get: if isSignedIn() && isValidId(clientId) && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(clientId) && isOwner(existing().ownerId);
+      allow list: if isOwner(existing().ownerId);
       allow create: if isVerifiedUser() &&
         isValidId(clientId) &&
         isValidClient(incoming()) &&
@@ -480,14 +497,14 @@ service cloud.firestore {
       allow update: if isVerifiedUser() &&
         isValidId(clientId) &&
         isValidClient(incoming()) &&
-        (existing().ownerId == request.auth.uid || isAdmin()) &&
-        (existing().pipelineStage != 'Inactive' || isAdmin()) &&
+        existing().ownerId == request.auth.uid &&
+        existing().pipelineStage != 'Inactive' &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
           incoming().diff(existing()).affectedKeys().hasOnly(['relationshipType', 'pipelineStage', 'nextFollowUp', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['primaryContactName', 'primaryContactTitle', 'primaryContactEmail', 'primaryContactPhone', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'companyName', 'relationshipType', 'pipelineStage', 'industry',
             'website', 'location', 'primaryContactName', 'primaryContactTitle',
@@ -495,90 +512,80 @@ service cloud.firestore {
             'feeTerms', 'nextFollowUp', 'notes', 'updatedAt'
           ])
         );
-      allow delete: if isVerifiedUser() && isValidId(clientId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow delete: if isValidId(clientId) && isOwner(existing().ownerId);
     }
 
     match /contacts/{contactId} {
-      allow get: if isSignedIn() && isValidId(contactId) && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(contactId) && isOwner(existing().ownerId);
+      allow list: if isOwner(existing().ownerId);
       allow create: if isVerifiedUser() &&
         isValidId(contactId) &&
         isValidContact(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        exists(/databases/$(database)/documents/clients/$(incoming().clientId)) &&
-        (get(/databases/$(database)/documents/clients/$(incoming().clientId)).data.ownerId == request.auth.uid || isAdmin());
+        ownsClientAfter(incoming().clientId);
       allow update: if isVerifiedUser() &&
         isValidId(contactId) &&
         isValidContact(incoming()) &&
-        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        existing().ownerId == request.auth.uid &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        (
-          incoming().clientId == existing().clientId ||
-          (
-            exists(/databases/$(database)/documents/clients/$(incoming().clientId)) &&
-            (get(/databases/$(database)/documents/clients/$(incoming().clientId)).data.ownerId == request.auth.uid || isAdmin())
-          )
-        ) &&
-        (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'clientId', 'clientName', 'fullName', 'jobTitle', 'department',
-            'email', 'phone', 'mobilePhone', 'linkedinUrl', 'isPrimary', 'notes', 'updatedAt'
-          ])
-        );
-      allow delete: if isVerifiedUser() && isValidId(contactId) && (existing().ownerId == request.auth.uid || isAdmin());
+        (incoming().clientId == existing().clientId || ownsClientAfter(incoming().clientId)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'clientId', 'clientName', 'fullName', 'jobTitle', 'department',
+          'email', 'phone', 'mobilePhone', 'linkedinUrl', 'isPrimary', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isValidId(contactId) && isOwner(existing().ownerId);
     }
 
     match /workspaceMeta/{metaId} {
-      allow get: if isSignedIn() && isValidId(metaId) && (metaId == request.auth.uid || isAdmin());
+      allow get: if isVerifiedUser() && isValidId(metaId) && metaId == request.auth.uid;
       allow list: if false;
       allow create: if isVerifiedUser() &&
         isValidId(metaId) &&
-        (metaId == request.auth.uid || isAdmin()) &&
+        metaId == request.auth.uid &&
         isValidWorkspaceMeta(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().updatedAt == request.time;
       allow update: if isVerifiedUser() &&
         isValidId(metaId) &&
-        (metaId == request.auth.uid || isAdmin()) &&
+        metaId == request.auth.uid &&
         isValidWorkspaceMeta(incoming()) &&
         incoming().ownerId == existing().ownerId &&
         incoming().updatedAt == request.time;
-      allow delete: if isVerifiedUser() && isValidId(metaId) && (metaId == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser() && isValidId(metaId) && metaId == request.auth.uid;
     }
 
     match /submissions/{submissionId} {
-      allow get: if isSignedIn() && isValidId(submissionId) && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(submissionId) && isOwner(existing().ownerId);
+      allow list: if isOwner(existing().ownerId);
       allow create: if isVerifiedUser() &&
         isValidId(submissionId) &&
         isValidSubmission(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().submittedAt == request.time &&
         incoming().updatedAt == request.time &&
-        exists(/databases/$(database)/documents/jobs/$(incoming().jobId)) &&
-        exists(/databases/$(database)/documents/candidates/$(incoming().candidateId)) &&
-        get(/databases/$(database)/documents/candidates/$(incoming().candidateId)).data.candidateType == 'Qualified';
+        ownsJobAfter(incoming().jobId) &&
+        ownsClientAfter(incoming().clientId) &&
+        ownsQualifiedCandidateAfter(incoming().candidateId);
       allow update: if isVerifiedUser() &&
         isValidId(submissionId) &&
         isValidSubmission(incoming()) &&
-        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        existing().ownerId == request.auth.uid &&
         incoming().ownerId == existing().ownerId &&
         incoming().jobId == existing().jobId &&
         incoming().candidateId == existing().candidateId &&
         incoming().submittedAt == existing().submittedAt &&
         incoming().updatedAt == request.time &&
-        (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']));
-      allow delete: if isVerifiedUser() && isValidId(submissionId) && (existing().ownerId == request.auth.uid || isAdmin());
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isValidId(submissionId) && isOwner(existing().ownerId);
     }
 
     match /emailTemplates/{templateId} {
-      allow get: if isSignedIn() && isValidId(templateId) && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(templateId) && isOwner(existing().ownerId);
+      allow list: if isOwner(existing().ownerId);
       allow create: if isVerifiedUser() &&
         isValidId(templateId) &&
         isValidEmailTemplate(incoming()) &&
@@ -588,20 +595,17 @@ service cloud.firestore {
       allow update: if isVerifiedUser() &&
         isValidId(templateId) &&
         isValidEmailTemplate(incoming()) &&
-        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        existing().ownerId == request.auth.uid &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetJobType', 'isDefault', 'subject', 'body', 'updatedAt'])
-        );
-      allow delete: if isVerifiedUser() && isValidId(templateId) && (existing().ownerId == request.auth.uid || isAdmin());
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetJobType', 'isDefault', 'subject', 'body', 'updatedAt']);
+      allow delete: if isValidId(templateId) && isOwner(existing().ownerId);
     }
 
     match /documentTemplates/{templateId} {
-      allow get: if isSignedIn() && isValidId(templateId) && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(templateId) && isOwner(existing().ownerId);
+      allow list: if isOwner(existing().ownerId);
       allow create: if isVerifiedUser() &&
         isValidId(templateId) &&
         isValidDocumentTemplate(incoming()) &&
@@ -611,37 +615,34 @@ service cloud.firestore {
       allow update: if isVerifiedUser() &&
         isValidId(templateId) &&
         isValidDocumentTemplate(incoming()) &&
-        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        existing().ownerId == request.auth.uid &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'description', 'documentType', 'isDefault',
-            'layoutStyle', 'accentColor', 'fontFamily', 'headerAlignment',
-            'sectionHeadingStyle', 'density', 'skillsLayout',
-            'agencyBrandName', 'agencySubtitle', 'footerText', 'confidentialityClause',
-            'includeAgencyHeader', 'includeFooter', 'includeContactDetails', 'includeLocation',
-            'includeIdAndCitizenship', 'includeSalaryAndNotice', 'useAnonymizedWorkHistory',
-            'includeSummarySection', 'includeSkillsSection', 'includeExperienceSection',
-            'includeEducation', 'includeCertificationsSection', 'includeRecruiterNotes',
-            'sectionOrder', 'sectionTitles', 'updatedAt'
-          ])
-        );
-      allow delete: if isVerifiedUser() && isValidId(templateId) && (existing().ownerId == request.auth.uid || isAdmin());
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'documentType', 'isDefault',
+          'layoutStyle', 'accentColor', 'fontFamily', 'headerAlignment',
+          'sectionHeadingStyle', 'density', 'skillsLayout',
+          'agencyBrandName', 'agencySubtitle', 'footerText', 'confidentialityClause',
+          'includeAgencyHeader', 'includeFooter', 'includeContactDetails', 'includeLocation',
+          'includeIdAndCitizenship', 'includeSalaryAndNotice', 'useAnonymizedWorkHistory',
+          'includeSummarySection', 'includeSkillsSection', 'includeExperienceSection',
+          'includeEducation', 'includeCertificationsSection', 'includeRecruiterNotes',
+          'sectionOrder', 'sectionTitles', 'updatedAt'
+        ]);
+      allow delete: if isValidId(templateId) && isOwner(existing().ownerId);
     }
 
     match /activities/{activityId} {
-      allow get: if isSignedIn() && isValidId(activityId) && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(activityId) && isOwner(existing().ownerId);
+      allow list: if isOwner(existing().ownerId);
       allow create: if isVerifiedUser() &&
         isValidId(activityId) &&
         isValidActivity(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().createdAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(activityId) && isAdmin() && isValidActivity(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt;
-      allow delete: if isVerifiedUser() && isValidId(activityId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow update: if false;
+      allow delete: if isValidId(activityId) && isOwner(existing().ownerId);
     }
   }
 }

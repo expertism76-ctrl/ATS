@@ -22,9 +22,10 @@ export const DIRTY_DOZEN_PAYLOADS = [
   },
   {
     id: 3,
-    name: 'Spoofed Admin Claim (unverified email)',
+    name: 'Cross-Tenant Email Bypass Attempt',
     collection: 'candidates',
-    auth: { uid: 'spoof-uid', email: 'expertism76@gmail.com', email_verified: false },
+    targetOwnerId: 'victim-uid',
+    auth: { uid: 'other-uid', email: 'expertism76@gmail.com', email_verified: true },
     payload: { ownerId: 'victim-uid', fullName: 'Tampered' },
     expected: 'PERMISSION_DENIED',
   },
@@ -71,10 +72,10 @@ export const DIRTY_DOZEN_PAYLOADS = [
   },
   {
     id: 9,
-    name: 'Orphaned Job Assignment',
-    collection: 'candidates',
-    auth: { uid: 'recruiter-1', email: 'recruiter@example.com', email_verified: true },
-    payload: { ownerId: 'recruiter-1', assignedJobId: 'nonexistent-job-999' },
+    name: 'Cross-Tenant Job / Client Reference',
+    collection: 'jobs',
+    auth: { uid: 'attacker-uid', email: 'attacker@example.com', email_verified: true },
+    payload: { ownerId: 'attacker-uid', clientId: 'victim-client-1' },
     expected: 'PERMISSION_DENIED',
   },
   {
@@ -111,11 +112,17 @@ export function verifyRulesStructure(rulesPath = 'firestore.rules') {
     'match /{document=**}',
     'isValidId(',
     'isVerifiedUser()',
+    'isOwner(',
+    'ownsJobAfter(',
+    'ownsClientAfter(',
+    'ownsQualifiedCandidateAfter(',
     'isValidCandidate(',
     'isValidJob(',
     'isValidClient(',
+    'isValidContact(',
     'isValidSubmission(',
     'isValidEmailTemplate(',
+    'isValidDocumentTemplate(',
     'isValidActivity(',
     'affectedKeys().hasOnly(',
     'request.time',
@@ -124,6 +131,9 @@ export function verifyRulesStructure(rulesPath = 'firestore.rules') {
     if (!content.includes(guard)) {
       throw new Error(`Missing required security guard: ${guard}`);
     }
+  }
+  if (content.includes('isAdmin(')) {
+    throw new Error('Cross-tenant isAdmin() override must not be present in single-tenant rules.');
   }
   return true;
 }

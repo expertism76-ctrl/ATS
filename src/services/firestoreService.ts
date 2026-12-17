@@ -1,19 +1,30 @@
 import {
   collection,
+  count,
   deleteDoc,
   doc,
+  documentId,
+  getAggregateFromServer,
+  getCountFromServer,
   getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
+  sum,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryConstraint,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  type Activity,
   type ActivityActionType,
   type ActivityEntityType,
   type Candidate,
@@ -48,6 +59,7 @@ import {
   NOTICE_PERIOD_OPTIONS,
   type NoticePeriodOption,
   type SalaryFrequencyOption,
+  type Submission,
   type SubmissionStatus,
 } from '../types';
 import {
@@ -389,23 +401,30 @@ export function buildSanitizedCandidatePayload(ownerId: string, data: CandidateI
 
 export async function createCandidateRecord(ownerId: string, data: CandidateInput): Promise<string> {
   const candidateId = generateRecordId('cand');
+  const activityId = generateRecordId('act');
   const payload = buildSanitizedCandidatePayload(ownerId, data);
-  try {
-    await setDoc(doc(db, 'candidates', candidateId), {
-      ...payload,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await logActivity({
-      ownerId,
-      entityType: 'Candidate',
-      entityId: candidateId,
-      entityName: payload.fullName,
-      actionType: payload.sourceFileName ? 'CV Parsed' : 'Note Logged',
-      summary: payload.sourceFileName
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'candidates', candidateId), {
+    ...payload,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'activities', activityId), {
+    ownerId,
+    entityType: 'Candidate',
+    entityId: candidateId,
+    entityName: clamp(payload.fullName, 140) || 'Candidate',
+    actionType: payload.sourceFileName ? 'CV Parsed' : 'Note Logged',
+    summary: clamp(
+      payload.sourceFileName
         ? `Added ${payload.fullName} (${payload.candidateNumber}) via CV "${payload.sourceFileName}"`
         : `Added candidate profile ${payload.candidateNumber} for ${payload.fullName}`,
-    });
+      500
+    ),
+    createdAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
     return candidateId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `candidates/${candidateId}`);
@@ -497,41 +516,49 @@ export async function updateCandidateAttachmentsAndFlags(params: {
   };
   const nextType = evaluateCandidateQualification(nextCandidate).candidateType;
 
-  try {
-    await updateDoc(doc(db, 'candidates', params.candidate.id), {
-      sourceFileName,
-      cvParsed,
-      formattedResumeGenerated,
-      candidateSummaryGenerated,
-      formattedResumeDoc,
-      candidateSummaryDoc,
-      attachments,
-      candidateType: nextType,
-      updatedAt: serverTimestamp(),
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'candidates', params.candidate.id), {
+    sourceFileName,
+    cvParsed,
+    formattedResumeGenerated,
+    candidateSummaryGenerated,
+    formattedResumeDoc,
+    candidateSummaryDoc,
+    attachments,
+    candidateType: nextType,
+    updatedAt: serverTimestamp(),
+  });
+
+  if (params.activitySummary) {
+    batch.set(doc(db, 'activities', generateRecordId('act')), {
+      ownerId: params.ownerId,
+      entityType: 'Candidate',
+      entityId: params.candidate.id,
+      entityName: clamp(params.candidate.fullName, 140) || 'Candidate',
+      actionType: 'Document Uploaded',
+      summary: clamp(params.activitySummary, 500) || 'Document uploaded',
+      createdAt: serverTimestamp(),
     });
-    if (params.activitySummary) {
-      await logActivity({
-        ownerId: params.ownerId,
-        entityType: 'Candidate',
-        entityId: params.candidate.id,
-        entityName: params.candidate.fullName,
-        actionType: 'Document Uploaded',
-        summary: params.activitySummary,
-      });
-    }
-    if (nextType !== params.candidate.candidateType) {
-      await logActivity({
-        ownerId: params.ownerId,
-        entityType: 'Candidate',
-        entityId: params.candidate.id,
-        entityName: params.candidate.fullName,
-        actionType: 'Qualification Updated',
-        summary:
-          nextType === 'Qualified'
-            ? `${params.candidate.fullName} met all 5 requirements and is now Qualified`
-            : `${params.candidate.fullName} reverted to Unqualified`,
-      });
-    }
+  }
+  if (nextType !== params.candidate.candidateType) {
+    batch.set(doc(db, 'activities', generateRecordId('act')), {
+      ownerId: params.ownerId,
+      entityType: 'Candidate',
+      entityId: params.candidate.id,
+      entityName: clamp(params.candidate.fullName, 140) || 'Candidate',
+      actionType: 'Qualification Updated',
+      summary: clamp(
+        nextType === 'Qualified'
+          ? `${params.candidate.fullName} met all 5 requirements and is now Qualified`
+          : `${params.candidate.fullName} reverted to Unqualified`,
+        500
+      ),
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
     return nextType;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `candidates/${params.candidate.id}`);
@@ -546,21 +573,27 @@ export async function updateCandidateStage(params: {
   assignedJobId: string;
   assignedClientName: string;
 }): Promise<void> {
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'candidates', params.candidateId), {
+    stage: params.stage,
+    assignedJobId: clamp(params.assignedJobId, FIELD_LIMITS.idMax),
+    assignedClientName: clamp(params.assignedClientName, FIELD_LIMITS.nameMax),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'activities', generateRecordId('act')), {
+    ownerId: params.ownerId,
+    entityType: 'Candidate',
+    entityId: params.candidateId,
+    entityName: clamp(params.candidateName, 140) || 'Candidate',
+    actionType: 'Stage Updated',
+    summary: clamp(
+      `Moved ${params.candidateName} to ${params.stage}${params.assignedClientName ? ` (${params.assignedClientName})` : ''}`,
+      500
+    ),
+    createdAt: serverTimestamp(),
+  });
   try {
-    await updateDoc(doc(db, 'candidates', params.candidateId), {
-      stage: params.stage,
-      assignedJobId: clamp(params.assignedJobId, FIELD_LIMITS.idMax),
-      assignedClientName: clamp(params.assignedClientName, FIELD_LIMITS.nameMax),
-      updatedAt: serverTimestamp(),
-    });
-    await logActivity({
-      ownerId: params.ownerId,
-      entityType: 'Candidate',
-      entityId: params.candidateId,
-      entityName: params.candidateName,
-      actionType: 'Stage Updated',
-      summary: `Moved ${params.candidateName} to ${params.stage}${params.assignedClientName ? ` (${params.assignedClientName})` : ''}`,
-    });
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `candidates/${params.candidateId}`);
   }
@@ -658,20 +691,23 @@ export function buildSanitizedJobPayload(ownerId: string, data: JobInput) {
 export async function createJobRecord(ownerId: string, data: JobInput): Promise<string> {
   const jobId = generateRecordId('job');
   const payload = buildSanitizedJobPayload(ownerId, data);
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'jobs', jobId), {
+    ...payload,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'activities', generateRecordId('act')), {
+    ownerId,
+    entityType: 'Job',
+    entityId: jobId,
+    entityName: clamp(payload.title, 140) || 'Job',
+    actionType: 'Job Created',
+    summary: clamp(`Created ${payload.jobType} "${payload.title}" linked to ${payload.clientName}`, 500),
+    createdAt: serverTimestamp(),
+  });
   try {
-    await setDoc(doc(db, 'jobs', jobId), {
-      ...payload,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await logActivity({
-      ownerId,
-      entityType: 'Job',
-      entityId: jobId,
-      entityName: payload.title,
-      actionType: 'Job Created',
-      summary: `Created ${payload.jobType} "${payload.title}" linked to ${payload.clientName}`,
-    });
+    await batch.commit();
     return jobId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `jobs/${jobId}`);
@@ -736,39 +772,45 @@ export function buildSanitizedClientPayload(ownerId: string, data: ClientInput) 
 export async function createClientRecord(ownerId: string, data: ClientInput): Promise<string> {
   const clientId = generateRecordId('cli');
   const payload = buildSanitizedClientPayload(ownerId, data);
-  try {
-    await setDoc(doc(db, 'clients', clientId), {
-      ...payload,
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'clients', clientId), {
+    ...payload,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  if (payload.primaryContactName) {
+    const contactId = generateRecordId('cnt');
+    batch.set(doc(db, 'contacts', contactId), {
+      ownerId,
+      clientId,
+      clientName: clamp(payload.companyName, 140),
+      fullName: clamp(payload.primaryContactName, 120),
+      jobTitle: clamp(payload.primaryContactTitle, 120),
+      department: '',
+      email: clamp(payload.primaryContactEmail, 160),
+      phone: clamp(payload.primaryContactPhone, 40),
+      mobilePhone: '',
+      linkedinUrl: '',
+      isPrimary: true,
+      notes: '',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    if (payload.primaryContactName) {
-      const contactId = generateRecordId('cnt');
-      await setDoc(doc(db, 'contacts', contactId), {
-        ownerId,
-        clientId,
-        clientName: clamp(payload.companyName, 140),
-        fullName: clamp(payload.primaryContactName, 120),
-        jobTitle: clamp(payload.primaryContactTitle, 120),
-        department: '',
-        email: clamp(payload.primaryContactEmail, 160),
-        phone: clamp(payload.primaryContactPhone, 40),
-        mobilePhone: '',
-        linkedinUrl: '',
-        isPrimary: true,
-        notes: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await logActivity({
-      ownerId,
-      entityType: 'Client',
-      entityId: clientId,
-      entityName: payload.companyName,
-      actionType: 'Client Call',
-      summary: `Added ${payload.relationshipType.toLowerCase()} "${payload.companyName}" (${payload.pipelineStage})`,
-    });
+  }
+  batch.set(doc(db, 'activities', generateRecordId('act')), {
+    ownerId,
+    entityType: 'Client',
+    entityId: clientId,
+    entityName: clamp(payload.companyName, 140) || 'Client',
+    actionType: 'Client Call',
+    summary: clamp(
+      `Added ${payload.relationshipType.toLowerCase()} "${payload.companyName}" (${payload.pipelineStage})`,
+      500
+    ),
+    createdAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
     return clientId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `clients/${clientId}`);
@@ -797,47 +839,59 @@ export async function updateClientStage(params: {
   nextFollowUp: string;
   isConversion?: boolean;
 }): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'clients', params.clientId), {
-      relationshipType: params.relationshipType,
-      pipelineStage: params.pipelineStage,
-      nextFollowUp: clamp(params.nextFollowUp, 40),
-      updatedAt: serverTimestamp(),
-    });
-    await logActivity({
-      ownerId: params.ownerId,
-      entityType: 'Client',
-      entityId: params.clientId,
-      entityName: params.companyName,
-      actionType: params.isConversion ? 'Lead Converted' : 'Stage Updated',
-      summary: params.isConversion
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'clients', params.clientId), {
+    relationshipType: params.relationshipType,
+    pipelineStage: params.pipelineStage,
+    nextFollowUp: clamp(params.nextFollowUp, 40),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'activities', generateRecordId('act')), {
+    ownerId: params.ownerId,
+    entityType: 'Client',
+    entityId: params.clientId,
+    entityName: clamp(params.companyName, 140) || 'Client',
+    actionType: params.isConversion ? 'Lead Converted' : 'Stage Updated',
+    summary: clamp(
+      params.isConversion
         ? `Converted prospective lead "${params.companyName}" to Active Customer`
         : `Updated "${params.companyName}" to ${params.pipelineStage}`,
-    });
+      500
+    ),
+    createdAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `clients/${params.clientId}`);
   }
 }
 
 export async function deleteClientRecord(clientId: string, ownerId?: string): Promise<void> {
+  const resolvedOwnerId = ownerId || auth.currentUser?.uid;
+  if (!resolvedOwnerId) {
+    throw new Error('Authentication required to delete a client record.');
+  }
   try {
-    const contactQuery = ownerId
-      ? query(
-          collection(db, 'contacts'),
-          where('ownerId', '==', ownerId),
-          where('clientId', '==', clientId),
-          limit(200)
-        )
-      : query(collection(db, 'contacts'), where('clientId', '==', clientId), limit(200));
-    const linkedContacts = await getDocs(contactQuery);
-    if (!linkedContacts.empty) {
+    while (true) {
+      const contactQuery = query(
+        collection(db, 'contacts'),
+        where('ownerId', '==', resolvedOwnerId),
+        where('clientId', '==', clientId),
+        limit(400)
+      );
+      const linkedContacts = await getDocs(contactQuery);
+      if (linkedContacts.empty) break;
       const batch = writeBatch(db);
       for (const cDoc of linkedContacts.docs) {
         batch.delete(cDoc.ref);
       }
-      batch.delete(doc(db, 'clients', clientId));
+      if (linkedContacts.docs.length < 400) {
+        batch.delete(doc(db, 'clients', clientId));
+        await batch.commit();
+        return;
+      }
       await batch.commit();
-      return;
     }
     await deleteDoc(doc(db, 'clients', clientId));
   } catch (error) {
@@ -874,29 +928,32 @@ export function buildSanitizedContactPayload(ownerId: string, data: ContactInput
 export async function createContactRecord(ownerId: string, data: ContactInput): Promise<string> {
   const contactId = generateRecordId('cnt');
   const payload = buildSanitizedContactPayload(ownerId, data);
-  try {
-    await setDoc(doc(db, 'contacts', contactId), {
-      ...payload,
-      createdAt: serverTimestamp(),
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'contacts', contactId), {
+    ...payload,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  if (payload.isPrimary) {
+    batch.update(doc(db, 'clients', payload.clientId), {
+      primaryContactName: payload.fullName,
+      primaryContactTitle: payload.jobTitle,
+      primaryContactEmail: payload.email,
+      primaryContactPhone: payload.phone || payload.mobilePhone,
       updatedAt: serverTimestamp(),
     });
-    if (payload.isPrimary) {
-      await updateDoc(doc(db, 'clients', payload.clientId), {
-        primaryContactName: payload.fullName,
-        primaryContactTitle: payload.jobTitle,
-        primaryContactEmail: payload.email,
-        primaryContactPhone: payload.phone || payload.mobilePhone,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await logActivity({
-      ownerId,
-      entityType: 'Contact',
-      entityId: contactId,
-      entityName: payload.fullName,
-      actionType: 'Contact Added',
-      summary: `Added contact ${payload.fullName} linked to ${payload.clientName}`,
-    });
+  }
+  batch.set(doc(db, 'activities', generateRecordId('act')), {
+    ownerId,
+    entityType: 'Contact',
+    entityId: contactId,
+    entityName: clamp(payload.fullName, 140) || 'Contact',
+    actionType: 'Contact Added',
+    summary: clamp(`Added contact ${payload.fullName} linked to ${payload.clientName}`, 500),
+    createdAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
     return contactId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `contacts/${contactId}`);
@@ -910,20 +967,22 @@ export async function updateContactRecord(
 ): Promise<void> {
   const payload = buildSanitizedContactPayload(ownerId, data);
   const { ownerId: _ignoreOwner, ...updatable } = payload;
-  try {
-    await updateDoc(doc(db, 'contacts', contactId), {
-      ...updatable,
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'contacts', contactId), {
+    ...updatable,
+    updatedAt: serverTimestamp(),
+  });
+  if (payload.isPrimary) {
+    batch.update(doc(db, 'clients', payload.clientId), {
+      primaryContactName: payload.fullName,
+      primaryContactTitle: payload.jobTitle,
+      primaryContactEmail: payload.email,
+      primaryContactPhone: payload.phone || payload.mobilePhone,
       updatedAt: serverTimestamp(),
     });
-    if (payload.isPrimary) {
-      await updateDoc(doc(db, 'clients', payload.clientId), {
-        primaryContactName: payload.fullName,
-        primaryContactTitle: payload.jobTitle,
-        primaryContactEmail: payload.email,
-        primaryContactPhone: payload.phone || payload.mobilePhone,
-        updatedAt: serverTimestamp(),
-      });
-    }
+  }
+  try {
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `contacts/${contactId}`);
   }
@@ -952,17 +1011,13 @@ const ALL_DATABASE_COLLECTIONS = [
 ] as const;
 
 export async function clearAllDatabaseContent(
-  ownerId: string,
-  userEmail?: string | null
+  ownerId: string
 ): Promise<{ deletedCount: number }> {
   let deletedCount = 0;
-  const isAdminAccount = userEmail === 'expertism76@gmail.com';
 
   for (const colName of ALL_DATABASE_COLLECTIONS) {
     while (true) {
-      const q = isAdminAccount
-        ? query(collection(db, colName), limit(400))
-        : query(collection(db, colName), where('ownerId', '==', ownerId), limit(400));
+      const q = query(collection(db, colName), where('ownerId', '==', ownerId), limit(400));
       let snap;
       try {
         snap = await getDocs(q);
@@ -1000,17 +1055,14 @@ export async function clearAllDatabaseContent(
   return { deletedCount };
 }
 
-export async function ensureInitialDatabaseClearOnce(
-  ownerId: string,
-  userEmail?: string | null
-): Promise<boolean> {
+export async function ensureInitialDatabaseClearOnce(ownerId: string): Promise<boolean> {
   const metaRef = doc(db, 'workspaceMeta', ownerId);
   try {
     const snap = await getDoc(metaRef);
     if (snap.exists() && snap.data()?.cleared20261209 === true) {
       return false;
     }
-    await clearAllDatabaseContent(ownerId, userEmail);
+    await clearAllDatabaseContent(ownerId);
     await setDoc(metaRef, {
       ownerId,
       cleared20261209: true,
@@ -1469,20 +1521,23 @@ export async function createDocumentTemplate(
 ): Promise<string> {
   const templateId = generateRecordId('dtpl');
   const payload = buildSanitizedDocumentTemplatePayload(ownerId, data);
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'documentTemplates', templateId), {
+    ...payload,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'activities', generateRecordId('act')), {
+    ownerId,
+    entityType: 'Candidate',
+    entityId: templateId,
+    entityName: clamp(payload.name, 140) || 'Document Template',
+    actionType: 'Document Template Saved',
+    summary: clamp(`Created document design template "${payload.name}"`, 500),
+    createdAt: serverTimestamp(),
+  });
   try {
-    await setDoc(doc(db, 'documentTemplates', templateId), {
-      ...payload,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await logActivity({
-      ownerId,
-      entityType: 'Candidate',
-      entityId: templateId,
-      entityName: payload.name,
-      actionType: 'Document Template Saved',
-      summary: `Created document design template "${payload.name}"`,
-    });
+    await batch.commit();
     return templateId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `documentTemplates/${templateId}`);
@@ -1496,19 +1551,22 @@ export async function updateDocumentTemplate(
 ): Promise<void> {
   const payload = buildSanitizedDocumentTemplatePayload(ownerId, data);
   const { ownerId: _ignoreOwner, ...updatable } = payload;
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'documentTemplates', templateId), {
+    ...updatable,
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'activities', generateRecordId('act')), {
+    ownerId,
+    entityType: 'Candidate',
+    entityId: templateId,
+    entityName: clamp(payload.name, 140) || 'Document Template',
+    actionType: 'Document Template Saved',
+    summary: clamp(`Updated document design template "${payload.name}"`, 500),
+    createdAt: serverTimestamp(),
+  });
   try {
-    await updateDoc(doc(db, 'documentTemplates', templateId), {
-      ...updatable,
-      updatedAt: serverTimestamp(),
-    });
-    await logActivity({
-      ownerId,
-      entityType: 'Candidate',
-      entityId: templateId,
-      entityName: payload.name,
-      actionType: 'Document Template Saved',
-      summary: `Updated document design template "${payload.name}"`,
-    });
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `documentTemplates/${templateId}`);
   }
@@ -1568,65 +1626,71 @@ export async function submitCandidatesToJob(params: {
     }
   }
 
-  const batch = writeBatch(db);
   const submissionIds: string[] = [];
+  const SUB_CHUNK_SIZE = 150; // 3 ops per candidate => <= 450 ops per batch
 
-  for (const item of params.items) {
-    const subId = generateRecordId('sub');
-    submissionIds.push(subId);
+  for (let i = 0; i < params.items.length; i += SUB_CHUNK_SIZE) {
+    const chunk = params.items.slice(i, i + SUB_CHUNK_SIZE);
+    const batch = writeBatch(db);
 
-    batch.set(doc(db, 'submissions', subId), {
-      ownerId: params.ownerId,
-      jobId: params.job.id,
-      jobTitle: clamp(params.job.title, 140),
-      jobType: params.job.jobType,
-      clientId: params.job.clientId,
-      clientName: clamp(params.job.clientName, 120),
-      candidateId: item.candidate.id,
-      candidateName: clamp(item.candidate.fullName, 120),
-      candidateNumber: clamp(item.candidate.candidateNumber, 40) || 'EXP-UNASSIGNED',
-      recipientEmail: clamp(params.recipientEmail, 160),
-      emailTemplateId: clamp(params.emailTemplateId, 128),
-      emailSubject: clamp(item.emailSubject, 240) || `Candidate Submission — ${params.job.title}`,
-      emailBody: clamp(item.emailBody, 6000) || 'Please find candidate submission attached.',
-      attachedDocType: item.attachedDocType,
-      attachedDocName: clamp(item.attachedDocName, 200),
-      attachedDocUrl: clamp(item.attachedDocUrl, 400),
-      status: 'Submitted',
-      submittedAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    for (const item of chunk) {
+      const subId = generateRecordId('sub');
+      submissionIds.push(subId);
 
-    batch.update(doc(db, 'candidates', item.candidate.id), {
-      stage: 'Submitted',
-      assignedJobId: params.job.id,
-      assignedClientName: clamp(params.job.clientName, 120),
-      updatedAt: serverTimestamp(),
-    });
+      batch.set(doc(db, 'submissions', subId), {
+        ownerId: params.ownerId,
+        jobId: params.job.id,
+        jobTitle: clamp(params.job.title, 140),
+        jobType: params.job.jobType,
+        clientId: params.job.clientId,
+        clientName: clamp(params.job.clientName, 120),
+        candidateId: item.candidate.id,
+        candidateName: clamp(item.candidate.fullName, 120),
+        candidateNumber: clamp(item.candidate.candidateNumber, 40) || 'EXP-UNASSIGNED',
+        recipientEmail: clamp(params.recipientEmail, 160),
+        emailTemplateId: clamp(params.emailTemplateId, 128),
+        emailSubject: clamp(item.emailSubject, 240) || `Candidate Submission — ${params.job.title}`,
+        emailBody: clamp(item.emailBody, 6000) || 'Please find candidate submission attached.',
+        attachedDocType: item.attachedDocType,
+        attachedDocName: clamp(item.attachedDocName, 200),
+        attachedDocUrl: clamp(item.attachedDocUrl, 400),
+        status: 'Submitted',
+        submittedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
 
-    const actId = generateRecordId('act');
-    const docLabel =
-      item.attachedDocType === 'candidate_summary' ? 'Candidate Summary' : 'Formatted Resume';
-    batch.set(doc(db, 'activities', actId), {
-      ownerId: params.ownerId,
-      entityType: 'Submission',
-      entityId: subId,
-      entityName: clamp(`${item.candidate.fullName} → ${params.job.title}`, 140),
-      actionType: 'Candidate Submitted',
-      summary: clamp(
-        `Submitted ${item.candidate.candidateNumber} to ${params.job.clientName} (${params.job.jobType}) with ${docLabel}`,
-        500
-      ),
-      createdAt: serverTimestamp(),
-    });
+      batch.update(doc(db, 'candidates', item.candidate.id), {
+        stage: 'Submitted',
+        assignedJobId: params.job.id,
+        assignedClientName: clamp(params.job.clientName, 120),
+        updatedAt: serverTimestamp(),
+      });
+
+      const actId = generateRecordId('act');
+      const docLabel =
+        item.attachedDocType === 'candidate_summary' ? 'Candidate Summary' : 'Formatted Resume';
+      batch.set(doc(db, 'activities', actId), {
+        ownerId: params.ownerId,
+        entityType: 'Submission',
+        entityId: subId,
+        entityName: clamp(`${item.candidate.fullName} → ${params.job.title}`, 140),
+        actionType: 'Candidate Submitted',
+        summary: clamp(
+          `Submitted ${item.candidate.candidateNumber} to ${params.job.clientName} (${params.job.jobType}) with ${docLabel}`,
+          500
+        ),
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'submissions-batch');
+    }
   }
 
-  try {
-    await batch.commit();
-    return submissionIds;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'submissions-batch');
-  }
+  return submissionIds;
 }
 
 export async function updateSubmissionStatus(
@@ -1657,9 +1721,9 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
   const nextWeek = new Date(today.getTime() + 5 * 86400000).toISOString().slice(0, 10);
   const twoDays = new Date(today.getTime() + 2 * 86400000).toISOString().slice(0, 10);
 
-  // Commit 1: Clients & Default Email Templates (parents must exist before Jobs reference clientId)
-  const batch1 = writeBatch(db);
-  batch1.set(doc(db, 'clients', cli1), {
+  // Single atomic batch for the entire sample workspace (uses existsAfter/getAfter in security rules)
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'clients', cli1), {
     ownerId,
     companyName: 'Aegis Payments SA',
     relationshipType: 'Customer',
@@ -1679,7 +1743,7 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     updatedAt: serverTimestamp(),
   });
 
-  batch1.set(doc(db, 'clients', cli2), {
+  batch.set(doc(db, 'clients', cli2), {
     ownerId,
     companyName: 'CapeGrid Energy Tech',
     relationshipType: 'Customer',
@@ -1699,7 +1763,7 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     updatedAt: serverTimestamp(),
   });
 
-  batch1.set(doc(db, 'clients', cli3), {
+  batch.set(doc(db, 'clients', cli3), {
     ownerId,
     companyName: 'Kestrel BioCompute',
     relationshipType: 'Lead',
@@ -1721,7 +1785,7 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
 
   for (const tpl of DEFAULT_EMAIL_TEMPLATES) {
     const tplId = generateRecordId('tpl');
-    batch1.set(doc(db, 'emailTemplates', tplId), {
+    batch.set(doc(db, 'emailTemplates', tplId), {
       ownerId,
       name: tpl.name,
       targetJobType: tpl.targetJobType,
@@ -1733,9 +1797,7 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     });
   }
 
-  // Commit 2: Jobs (linked to clients created in batch1)
-  const batch2 = writeBatch(db);
-  batch2.set(doc(db, 'jobs', job1), {
+  batch.set(doc(db, 'jobs', job1), {
     ownerId,
     title: 'Senior Distributed Systems Engineer',
     jobType: 'Live Job',
@@ -1754,7 +1816,7 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     updatedAt: serverTimestamp(),
   });
 
-  batch2.set(doc(db, 'jobs', job2), {
+  batch.set(doc(db, 'jobs', job2), {
     ownerId,
     title: 'Principal ML Infrastructure Engineer',
     jobType: 'Lead',
@@ -1773,9 +1835,7 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     updatedAt: serverTimestamp(),
   });
 
-  // Commit 3: Candidates (after jobs exist so assignedJobId passes exists() check)
-  const batch3 = writeBatch(db);
-  batch3.set(doc(db, 'candidates', cand1), {
+  batch.set(doc(db, 'candidates', cand1), {
     ownerId,
     candidateNumber: 'EXP-10421',
     fullName: 'Sipho Ndlovu',
@@ -1850,7 +1910,7 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     updatedAt: serverTimestamp(),
   });
 
-  batch3.set(doc(db, 'candidates', cand2), {
+  batch.set(doc(db, 'candidates', cand2), {
     ownerId,
     candidateNumber: 'EXP-10422',
     fullName: 'Chloé Vermeulen',
@@ -1916,7 +1976,7 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     updatedAt: serverTimestamp(),
   });
 
-  batch3.set(doc(db, 'candidates', cand3), {
+  batch.set(doc(db, 'candidates', cand3), {
     ownerId,
     candidateNumber: 'EXP-10423',
     fullName: 'Daniel Okafor',
@@ -1981,11 +2041,8 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
     updatedAt: serverTimestamp(),
   });
 
-  // Commit 4: Initial workspace activity (submissions require Qualified candidates)
-  const batch4 = writeBatch(db);
   const act1 = generateRecordId('act');
-
-  batch4.set(doc(db, 'activities', act1), {
+  batch.set(doc(db, 'activities', act1), {
     ownerId,
     entityType: 'Client',
     entityId: cli3,
@@ -1996,11 +2053,396 @@ export async function seedSampleAgencyData(ownerId: string): Promise<void> {
   });
 
   try {
-    await batch1.commit();
-    await batch2.commit();
-    await batch3.commit();
-    await batch4.commit();
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'batch-seed');
   }
 }
+
+// ==========================================
+// Paginated Queries & Server-Side Aggregates
+// ==========================================
+export const DEFAULT_PAGE_SIZE = 25;
+
+export interface PaginatedResult<T> {
+  items: T[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+export interface WorkspaceMetrics {
+  totalCandidates: number;
+  activeCandidates: number;
+  stageCounts: Record<CandidateStage, number>;
+  totalJobs: number;
+  openJobs: number;
+  liveJobs: number;
+  leadJobs: number;
+  totalClients: number;
+  customersCount: number;
+  leadsCount: number;
+  totalBookValue: number;
+  leadPipelineValue: number;
+  totalContacts: number;
+  totalSubmissions: number;
+}
+
+export async function fetchWorkspaceMetrics(ownerId: string): Promise<WorkspaceMetrics> {
+  try {
+    const [
+      candTotalSnap,
+      candSourcedSnap,
+      candScreeningSnap,
+      candSubmittedSnap,
+      candInterviewingSnap,
+      candOfferSnap,
+      candPlacedSnap,
+      candArchivedSnap,
+      jobTotalSnap,
+      jobLiveSnap,
+      jobLeadSnap,
+      jobOpenSnap,
+      jobInterviewSnap,
+      jobOfferSnap,
+      clientAllAggSnap,
+      clientInactiveAggSnap,
+      clientLeadAggSnap,
+      contactsTotalSnap,
+      submissionsTotalSnap,
+    ] = await Promise.all([
+      getCountFromServer(query(collection(db, 'candidates'), where('ownerId', '==', ownerId))),
+      getCountFromServer(
+        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Sourced'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Screening'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Submitted'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Interviewing'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Offer'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Placed'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'candidates'), where('ownerId', '==', ownerId), where('stage', '==', 'Archived'))
+      ),
+      getCountFromServer(query(collection(db, 'jobs'), where('ownerId', '==', ownerId))),
+      getCountFromServer(
+        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('jobType', '==', 'Live Job'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('jobType', '==', 'Lead'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('status', '==', 'Open'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('status', '==', 'Interviewing'))
+      ),
+      getCountFromServer(
+        query(collection(db, 'jobs'), where('ownerId', '==', ownerId), where('status', '==', 'Offer Pending'))
+      ),
+      getAggregateFromServer(query(collection(db, 'clients'), where('ownerId', '==', ownerId)), {
+        totalCount: count(),
+        totalValue: sum('estimatedDealValue'),
+      }),
+      getAggregateFromServer(
+        query(collection(db, 'clients'), where('ownerId', '==', ownerId), where('pipelineStage', '==', 'Inactive')),
+        { inactiveValue: sum('estimatedDealValue') }
+      ),
+      getAggregateFromServer(
+        query(collection(db, 'clients'), where('ownerId', '==', ownerId), where('relationshipType', '==', 'Lead')),
+        { leadCount: count(), leadValue: sum('estimatedDealValue') }
+      ),
+      getCountFromServer(query(collection(db, 'contacts'), where('ownerId', '==', ownerId))),
+      getCountFromServer(query(collection(db, 'submissions'), where('ownerId', '==', ownerId))),
+    ]);
+
+    const totalCandidates = candTotalSnap.data().count;
+    const archivedCount = candArchivedSnap.data().count;
+    const activeCandidates = Math.max(0, totalCandidates - archivedCount);
+    const stageCounts: Record<CandidateStage, number> = {
+      Sourced: candSourcedSnap.data().count,
+      Screening: candScreeningSnap.data().count,
+      Submitted: candSubmittedSnap.data().count,
+      Interviewing: candInterviewingSnap.data().count,
+      Offer: candOfferSnap.data().count,
+      Placed: candPlacedSnap.data().count,
+      Archived: archivedCount,
+    };
+    const totalClients = clientAllAggSnap.data().totalCount;
+    const leadsCount = clientLeadAggSnap.data().leadCount;
+    const totalBookValue = Math.max(
+      0,
+      Number(clientAllAggSnap.data().totalValue || 0) -
+        Number(clientInactiveAggSnap.data().inactiveValue || 0)
+    );
+
+    return {
+      totalCandidates,
+      activeCandidates,
+      stageCounts,
+      totalJobs: jobTotalSnap.data().count,
+      openJobs: jobOpenSnap.data().count + jobInterviewSnap.data().count + jobOfferSnap.data().count,
+      liveJobs: jobLiveSnap.data().count,
+      leadJobs: jobLeadSnap.data().count,
+      totalClients,
+      customersCount: Math.max(0, totalClients - leadsCount),
+      leadsCount,
+      totalBookValue,
+      leadPipelineValue: Number(clientLeadAggSnap.data().leadValue || 0),
+      totalContacts: contactsTotalSnap.data().count,
+      totalSubmissions: submissionsTotalSnap.data().count,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'workspace-metrics');
+  }
+}
+
+export async function fetchCandidatesPage(
+  ownerId: string,
+  options?: {
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    stageFilter?: CandidateStage | 'All';
+  }
+): Promise<PaginatedResult<Candidate>> {
+  const pageSize = options?.pageSize ?? DEFAULT_PAGE_SIZE;
+  const constraints: QueryConstraint[] = [where('ownerId', '==', ownerId)];
+  if (options?.stageFilter && options.stageFilter !== 'All') {
+    constraints.push(where('stage', '==', options.stageFilter));
+  }
+  constraints.push(orderBy('updatedAt', 'desc'), orderBy(documentId()));
+  if (options?.cursor) {
+    constraints.push(startAfter(options.cursor));
+  }
+  constraints.push(limit(pageSize + 1));
+
+  try {
+    const snap = await getDocs(query(collection(db, 'candidates'), ...constraints));
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: pageDocs.map((d) => normalizeCandidateRecord(d.id, d.data() as Record<string, unknown>)),
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : options?.cursor ?? null,
+      hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'candidates');
+  }
+}
+
+export async function fetchJobsPage(
+  ownerId: string,
+  options?: {
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    statusFilter?: string;
+    jobTypeFilter?: JobType | 'All';
+  }
+): Promise<PaginatedResult<Job>> {
+  const pageSize = options?.pageSize ?? DEFAULT_PAGE_SIZE;
+  const constraints: QueryConstraint[] = [where('ownerId', '==', ownerId)];
+  if (options?.statusFilter && options.statusFilter !== 'All') {
+    constraints.push(where('status', '==', options.statusFilter));
+  } else if (options?.jobTypeFilter && options.jobTypeFilter !== 'All') {
+    constraints.push(where('jobType', '==', options.jobTypeFilter));
+  }
+  constraints.push(orderBy('updatedAt', 'desc'), orderBy(documentId()));
+  if (options?.cursor) {
+    constraints.push(startAfter(options.cursor));
+  }
+  constraints.push(limit(pageSize + 1));
+
+  try {
+    const snap = await getDocs(query(collection(db, 'jobs'), ...constraints));
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: pageDocs.map((d) => normalizeJobRecord(d.id, d.data() as Record<string, unknown>)),
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : options?.cursor ?? null,
+      hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'jobs');
+  }
+}
+
+export async function fetchClientsPage(
+  ownerId: string,
+  options?: {
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    relationshipTypeFilter?: ClientRelationshipType | 'All';
+  }
+): Promise<PaginatedResult<Client>> {
+  const pageSize = options?.pageSize ?? DEFAULT_PAGE_SIZE;
+  const constraints: QueryConstraint[] = [where('ownerId', '==', ownerId)];
+  if (options?.relationshipTypeFilter && options.relationshipTypeFilter !== 'All') {
+    constraints.push(where('relationshipType', '==', options.relationshipTypeFilter));
+  }
+  constraints.push(orderBy('updatedAt', 'desc'), orderBy(documentId()));
+  if (options?.cursor) {
+    constraints.push(startAfter(options.cursor));
+  }
+  constraints.push(limit(pageSize + 1));
+
+  try {
+    const snap = await getDocs(query(collection(db, 'clients'), ...constraints));
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: pageDocs.map((d) => ({ id: d.id, ...(d.data() as Omit<Client, 'id'>) })),
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : options?.cursor ?? null,
+      hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'clients');
+  }
+}
+
+export async function fetchContactsPage(
+  ownerId: string,
+  options?: {
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    clientIdFilter?: string;
+  }
+): Promise<PaginatedResult<Contact>> {
+  const pageSize = options?.pageSize ?? DEFAULT_PAGE_SIZE;
+  const constraints: QueryConstraint[] = [where('ownerId', '==', ownerId)];
+  if (options?.clientIdFilter && options.clientIdFilter !== 'All') {
+    constraints.push(where('clientId', '==', options.clientIdFilter));
+  }
+  constraints.push(orderBy('fullName', 'asc'), orderBy(documentId()));
+  if (options?.cursor) {
+    constraints.push(startAfter(options.cursor));
+  }
+  constraints.push(limit(pageSize + 1));
+
+  try {
+    const snap = await getDocs(query(collection(db, 'contacts'), ...constraints));
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: pageDocs.map((d) => normalizeContactRecord(d.id, d.data() as Record<string, unknown>)),
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : options?.cursor ?? null,
+      hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'contacts');
+  }
+}
+
+export async function fetchSubmissionsPage(
+  ownerId: string,
+  options?: {
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+  }
+): Promise<PaginatedResult<Submission>> {
+  const pageSize = options?.pageSize ?? DEFAULT_PAGE_SIZE;
+  const constraints: QueryConstraint[] = [
+    where('ownerId', '==', ownerId),
+    orderBy('submittedAt', 'desc'),
+    orderBy(documentId()),
+  ];
+  if (options?.cursor) {
+    constraints.push(startAfter(options.cursor));
+  }
+  constraints.push(limit(pageSize + 1));
+
+  try {
+    const snap = await getDocs(query(collection(db, 'submissions'), ...constraints));
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: pageDocs.map((d) => ({ id: d.id, ...(d.data() as Omit<Submission, 'id'>) })),
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : options?.cursor ?? null,
+      hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'submissions');
+  }
+}
+
+export async function fetchRecentActivities(ownerId: string, maxItems = 20): Promise<Activity[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'activities'),
+        where('ownerId', '==', ownerId),
+        orderBy('createdAt', 'desc'),
+        orderBy(documentId()),
+        limit(maxItems)
+      )
+    );
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Activity, 'id'>) }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'activities');
+  }
+}
+
+export async function fetchUpcomingFollowUps(ownerId: string, maxItems = 5): Promise<Client[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'clients'),
+        where('ownerId', '==', ownerId),
+        where('nextFollowUp', '>', ''),
+        orderBy('nextFollowUp', 'asc'),
+        orderBy(documentId()),
+        limit(12)
+      )
+    );
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<Client, 'id'>) }))
+      .filter((c) => c.pipelineStage !== 'Inactive')
+      .slice(0, maxItems);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'clients');
+  }
+}
+
+export async function fetchEmailTemplatesOnce(ownerId: string): Promise<EmailTemplate[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'emailTemplates'),
+        where('ownerId', '==', ownerId),
+        orderBy('name', 'asc'),
+        orderBy(documentId()),
+        limit(50)
+      )
+    );
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EmailTemplate, 'id'>) }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'emailTemplates');
+  }
+}
+
+export async function fetchDocumentTemplatesOnce(ownerId: string): Promise<DocumentTemplate[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'documentTemplates'),
+        where('ownerId', '==', ownerId),
+        orderBy('name', 'asc'),
+        orderBy(documentId()),
+        limit(50)
+      )
+    );
+    return snap.docs
+      .map((d) => normalizeDocumentTemplateRecord(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'documentTemplates');
+  }
+}
+

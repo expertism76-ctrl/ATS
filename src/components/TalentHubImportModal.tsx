@@ -28,6 +28,7 @@ import {
   type ImportProgressUpdate,
 } from '../services/importService';
 import { ZohoCsvImportPanel } from './ZohoCsvImportPanel';
+import { CrmCsvImportPanel } from './CrmCsvImportPanel';
 import type {
   Candidate,
   Client,
@@ -46,7 +47,8 @@ export interface IncomingPostMessageTransfer {
 
 interface TalentHubImportModalProps {
   ownerId: string;
-  initialMode?: 'talent_hub' | 'zoho_csv';
+  initialMode?: 'talent_hub' | 'crm_csv' | 'zoho_csv';
+  initialCsvEntityHint?: 'clients' | 'contacts' | 'jobs' | null;
   existing: {
     clients: Client[];
     contacts?: Contact[];
@@ -70,6 +72,7 @@ const MAX_DISPLAYED_NOTICES = 100;
 export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
   ownerId,
   initialMode = 'talent_hub',
+  initialCsvEntityHint = null,
   existing,
   incomingPostMessage,
   initialAssetUrl,
@@ -78,10 +81,11 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
   onClose,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [importMode, setImportMode] = useState<'talent_hub' | 'zoho_csv'>(
+  const [importMode, setImportMode] = useState<'talent_hub' | 'crm_csv' | 'zoho_csv'>(
     incomingPostMessage || initialAssetUrl ? 'talent_hub' : initialMode
   );
   const [zohoImporting, setZohoImporting] = useState(false);
+  const [crmCsvImporting, setCrmCsvImporting] = useState(false);
   const [inputTab, setInputTab] = useState<InputTab>(incomingPostMessage ? 'postmessage' : 'file');
   const [dragActive, setDragActive] = useState(false);
 
@@ -271,7 +275,7 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
     }
   };
 
-  const anyImporting = isImporting || zohoImporting;
+  const anyImporting = isImporting || zohoImporting || crmCsvImporting;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4">
@@ -282,11 +286,15 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
             <h2 className="text-lg font-semibold text-slate-900">
               {importMode === 'zoho_csv'
                 ? 'Import Zoho Recruit Candidate CSVs'
-                : 'Import from Expertism Talent Hub'}
+                : importMode === 'crm_csv'
+                  ? 'Import Clients, Contacts & Jobs via CSV'
+                  : 'Import from Expertism Talent Hub'}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               {importMode === 'zoho_csv' ? (
                 'Drop multiple Zoho Recruit CSV exports (Candidates, Experience, Education, Notes, Attachments) to assemble linked records.'
+              ) : importMode === 'crm_csv' ? (
+                'Upload single or combined .csv files for Clients, Contacts, and Jobs with automatic parent-company linking and deduplication.'
               ) : (
                 <>
                   Ingests <span className="font-mono">{EXPERTISM_TRANSFER_SCHEMA}</span> exports via JSON file, pasted payload, or verified browser postMessage.
@@ -311,6 +319,18 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
               <button
                 type="button"
                 disabled={anyImporting}
+                onClick={() => setImportMode('crm_csv')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                  importMode === 'crm_csv'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Clients / Contacts / Jobs CSV
+              </button>
+              <button
+                type="button"
+                disabled={anyImporting}
                 onClick={() => setImportMode('zoho_csv')}
                 className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
                   importMode === 'zoho_csv'
@@ -318,7 +338,7 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Zoho Recruit CSVs
+                Zoho Candidates CSV
               </button>
             </div>
             <button
@@ -338,6 +358,14 @@ export const TalentHubImportModal: React.FC<TalentHubImportModalProps> = ({
             ownerId={ownerId}
             existingCandidates={existing.candidates}
             onImportingChange={setZohoImporting}
+            onClose={onClose}
+          />
+        ) : importMode === 'crm_csv' ? (
+          <CrmCsvImportPanel
+            ownerId={ownerId}
+            initialEntityHint={initialCsvEntityHint}
+            existing={existing}
+            onImportingChange={setCrmCsvImporting}
             onClose={onClose}
           />
         ) : (

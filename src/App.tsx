@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   signInWithPopup,
   signOut,
@@ -7,10 +7,15 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  documentId,
   limit,
   onSnapshot,
+  orderBy,
   query,
   where,
+  type DocumentData,
+  type QueryConstraint,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import {
   ArrowRight,
@@ -20,8 +25,10 @@ import {
   CheckCircle2,
   Database,
   Download,
+  FileSpreadsheet,
   FileText,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Mail,
   Menu,
@@ -36,9 +43,17 @@ import {
 } from 'lucide-react';
 import { auth, db, googleProvider, handleFirestoreError, OperationType, testConnection } from './firebase';
 import {
-  backfillCandidateQualificationFields,
   clearAllDatabaseContent,
+  DEFAULT_PAGE_SIZE,
   ensureInitialDatabaseClearOnce,
+  fetchCandidatesPage,
+  fetchClientsPage,
+  fetchContactsPage,
+  fetchEmailTemplatesOnce,
+  fetchJobsPage,
+  fetchSubmissionsPage,
+  fetchUpcomingFollowUps,
+  fetchWorkspaceMetrics,
   normalizeCandidateRecord,
   normalizeContactRecord,
   normalizeDocumentTemplateRecord,
@@ -47,6 +62,7 @@ import {
   updateCandidateStage,
   updateClientStage,
   updateJobStatus,
+  type WorkspaceMetrics,
 } from './services/firestoreService';
 import { SUBMISSION_LOCK_TOOLTIP } from './utils/candidateQualification';
 import {
@@ -155,15 +171,41 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Live Firestore collections
-  const [candidates, setCandidates] = useState<Candidate[]>([]);
-  const [jobs, setJobs] = useState<Job[]>([]);
-  const [clients, setClients] = useState<Client[]>([]);
-  const [contacts, setContacts] = useState<Contact[]>([]);
+  // Paginated & Active-Tab Firestore Collections
+  const [candidatesPage1, setCandidatesPage1] = useState<Candidate[]>([]);
+  const [candidatesExtra, setCandidatesExtra] = useState<Candidate[]>([]);
+  const [candidatesCursor, setCandidatesCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [candidatesHasMore, setCandidatesHasMore] = useState(false);
+  const [loadingMoreCandidates, setLoadingMoreCandidates] = useState(false);
+  const candidatesHasExtraRef = useRef(false);
+
+  const [jobsPage1, setJobsPage1] = useState<Job[]>([]);
+  const [jobsExtra, setJobsExtra] = useState<Job[]>([]);
+  const [jobsCursor, setJobsCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [jobsHasMore, setJobsHasMore] = useState(false);
+  const [loadingMoreJobs, setLoadingMoreJobs] = useState(false);
+  const jobsHasExtraRef = useRef(false);
+
+  const [clientsPage1, setClientsPage1] = useState<Client[]>([]);
+  const [clientsExtra, setClientsExtra] = useState<Client[]>([]);
+  const [clientsCursor, setClientsCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [clientsHasMore, setClientsHasMore] = useState(false);
+  const [loadingMoreClients, setLoadingMoreClients] = useState(false);
+  const clientsHasExtraRef = useRef(false);
+
+  const [contactsPage1, setContactsPage1] = useState<Contact[]>([]);
+  const [contactsExtra, setContactsExtra] = useState<Contact[]>([]);
+  const [contactsCursor, setContactsCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [contactsHasMore, setContactsHasMore] = useState(false);
+  const [loadingMoreContacts, setLoadingMoreContacts] = useState(false);
+  const contactsHasExtraRef = useRef(false);
+
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [emailTemplates, setEmailTemplates] = useState<EmailTemplate[]>([]);
   const [documentTemplates, setDocumentTemplates] = useState<DocumentTemplate[]>([]);
   const [activities, setActivities] = useState<Activity[]>([]);
+  const [upcomingFollowUps, setUpcomingFollowUps] = useState<Client[]>([]);
+  const [metrics, setMetrics] = useState<WorkspaceMetrics | null>(null);
   const [dataLoading, setDataLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
   const [clearingDb, setClearingDb] = useState(false);
@@ -209,6 +251,8 @@ export default function App() {
   } | null>(null);
   const [showEmailTemplatesModal, setShowEmailTemplatesModal] = useState(false);
   const [showTalentHubImportModal, setShowTalentHubImportModal] = useState(false);
+  const [importModalMode, setImportModalMode] = useState<'talent_hub' | 'crm_csv' | 'zoho_csv'>('talent_hub');
+  const [crmCsvEntityHint, setCrmCsvEntityHint] = useState<'clients' | 'contacts' | 'jobs' | null>(null);
   const [talentHubInitialAssetUrl, setTalentHubInitialAssetUrl] = useState<string | null>(null);
   const [exportBannerDismissed, setExportBannerDismissed] = useState<boolean>(() => {
     try {
@@ -220,7 +264,26 @@ export default function App() {
   const [incomingPostMessage, setIncomingPostMessage] =
     useState<IncomingPostMessageTransfer | null>(null);
   const [blockedPostMessageNotice, setBlockedPostMessageNotice] = useState<string | null>(null);
-  const backfilledIdsRef = useRef<Set<string>>(new Set());
+
+  const candidates = useMemo(() => {
+    const seen = new Set(candidatesPage1.map((item) => item.id));
+    return [...candidatesPage1, ...candidatesExtra.filter((item) => !seen.has(item.id))];
+  }, [candidatesPage1, candidatesExtra]);
+
+  const jobs = useMemo(() => {
+    const seen = new Set(jobsPage1.map((item) => item.id));
+    return [...jobsPage1, ...jobsExtra.filter((item) => !seen.has(item.id))];
+  }, [jobsPage1, jobsExtra]);
+
+  const clients = useMemo(() => {
+    const seen = new Set(clientsPage1.map((item) => item.id));
+    return [...clientsPage1, ...clientsExtra.filter((item) => !seen.has(item.id))];
+  }, [clientsPage1, clientsExtra]);
+
+  const contacts = useMemo(() => {
+    const seen = new Set(contactsPage1.map((item) => item.id));
+    return [...contactsPage1, ...contactsExtra.filter((item) => !seen.has(item.id))];
+  }, [contactsPage1, contactsExtra]);
 
   useEffect(() => {
     const handlePostMessage = (event: MessageEvent) => {
@@ -254,14 +317,28 @@ export default function App() {
       setUser(nextUser);
       setAuthReady(true);
       if (!nextUser) {
-        setCandidates([]);
-        setJobs([]);
-        setClients([]);
-        setContacts([]);
+        setCandidatesPage1([]);
+        setCandidatesExtra([]);
+        setCandidatesCursor(null);
+        setCandidatesHasMore(false);
+        setJobsPage1([]);
+        setJobsExtra([]);
+        setJobsCursor(null);
+        setJobsHasMore(false);
+        setClientsPage1([]);
+        setClientsExtra([]);
+        setClientsCursor(null);
+        setClientsHasMore(false);
+        setContactsPage1([]);
+        setContactsExtra([]);
+        setContactsCursor(null);
+        setContactsHasMore(false);
         setSubmissions([]);
         setEmailTemplates([]);
         setDocumentTemplates([]);
         setActivities([]);
+        setUpcomingFollowUps([]);
+        setMetrics(null);
         setDataLoading(false);
       }
     });
@@ -270,107 +347,259 @@ export default function App() {
 
   const uid = user?.uid;
 
+  const refreshMetricsAndOverview = useCallback(async () => {
+    if (!uid) return;
+    try {
+      const [nextMetrics, nextFollowUps] = await Promise.all([
+        fetchWorkspaceMetrics(uid),
+        fetchUpcomingFollowUps(uid, 5),
+      ]);
+      setMetrics(nextMetrics);
+      setUpcomingFollowUps(nextFollowUps);
+    } catch {
+      // Errors surfaced cleanly by firestoreService
+    } finally {
+      setDataLoading(false);
+    }
+  }, [uid]);
+
   useEffect(() => {
     if (!authReady || !uid) return;
     let cancelled = false;
+    setDataLoading(true);
     (async () => {
       try {
-        const didClear = await ensureInitialDatabaseClearOnce(uid, user?.email);
+        const didClear = await ensureInitialDatabaseClearOnce(uid);
         if (didClear && !cancelled) {
           setClearStatusMessage('Cleared previous database records. Your workspace is clean.');
           setTimeout(() => setClearStatusMessage(null), 5000);
         }
+        if (!cancelled) {
+          await refreshMetricsAndOverview();
+        }
       } catch {
-        // Handled cleanly inside firestoreService
+        if (!cancelled) setDataLoading(false);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [authReady, uid, user?.email]);
+  }, [authReady, uid, refreshMetricsAndOverview]);
 
+  // Active-tab-scoped real-time listener for Overview recent activities (max 15 docs)
   useEffect(() => {
-    if (!authReady || !uid) return;
-    setDataLoading(true);
-    const initialDone = { c: false, j: false, cl: false };
-    const markLoaded = (key: 'c' | 'j' | 'cl') => {
-      initialDone[key] = true;
-      if (initialDone.c && initialDone.j && initialDone.cl) {
-        setDataLoading(false);
-      }
-    };
+    if (!authReady || !uid || activeTab !== 'overview') return;
+    const unsubActivities = onSnapshot(
+      query(
+        collection(db, 'activities'),
+        where('ownerId', '==', uid),
+        orderBy('createdAt', 'desc'),
+        orderBy(documentId()),
+        limit(15)
+      ),
+      (snap) => {
+        setActivities(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Activity, 'id'>) })));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'activities')
+    );
+    return unsubActivities;
+  }, [authReady, uid, activeTab]);
+
+  // Active-tab-scoped real-time listener for Candidates page 1 (server-sorted, 25 docs)
+  useEffect(() => {
+    if (!authReady || !uid || activeTab !== 'candidates') return;
+    candidatesHasExtraRef.current = false;
+    setCandidatesExtra([]);
+    setCandidatesCursor(null);
+
+    const constraints: QueryConstraint[] = [where('ownerId', '==', uid)];
+    if (candidateStageFilter !== 'All') {
+      constraints.push(where('stage', '==', candidateStageFilter));
+    }
+    constraints.push(
+      orderBy('updatedAt', 'desc'),
+      orderBy(documentId()),
+      limit(DEFAULT_PAGE_SIZE + 1)
+    );
 
     const unsubCandidates = onSnapshot(
-      query(collection(db, 'candidates'), where('ownerId', '==', uid), limit(100)),
+      query(collection(db, 'candidates'), ...constraints),
       (snap) => {
-        const rows = snap.docs
-          .map((d) => {
-            const raw = d.data() as Record<string, unknown>;
-            const normalized = normalizeCandidateRecord(d.id, raw);
-            if (
-              (!('candidateType' in raw) || !Array.isArray(raw.attachments)) &&
-              !backfilledIdsRef.current.has(d.id)
-            ) {
-              backfilledIdsRef.current.add(d.id);
-              void backfillCandidateQualificationFields(normalized);
-            }
-            return normalized;
-          })
-          .sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt));
-        setCandidates(rows);
-        markLoaded('c');
+        const hasMore = snap.docs.length > DEFAULT_PAGE_SIZE;
+        const pageDocs = hasMore ? snap.docs.slice(0, DEFAULT_PAGE_SIZE) : snap.docs;
+        setCandidatesPage1(
+          pageDocs.map((d) => normalizeCandidateRecord(d.id, d.data() as Record<string, unknown>))
+        );
+        if (!candidatesHasExtraRef.current) {
+          setCandidatesCursor(pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null);
+          setCandidatesHasMore(hasMore);
+        }
+        setDataLoading(false);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'candidates')
     );
+    return unsubCandidates;
+  }, [authReady, uid, activeTab, candidateStageFilter]);
+
+  // Active-tab-scoped real-time listener for Jobs page 1 (server-sorted, 25 docs)
+  useEffect(() => {
+    if (!authReady || !uid || activeTab !== 'jobs') return;
+    jobsHasExtraRef.current = false;
+    setJobsExtra([]);
+    setJobsCursor(null);
+
+    const constraints: QueryConstraint[] = [where('ownerId', '==', uid)];
+    if (jobStatusFilter !== 'All') {
+      constraints.push(where('status', '==', jobStatusFilter));
+    } else if (jobTypeFilter !== 'All') {
+      constraints.push(where('jobType', '==', jobTypeFilter));
+    }
+    constraints.push(
+      orderBy('updatedAt', 'desc'),
+      orderBy(documentId()),
+      limit(DEFAULT_PAGE_SIZE + 1)
+    );
 
     const unsubJobs = onSnapshot(
-      query(collection(db, 'jobs'), where('ownerId', '==', uid), limit(100)),
+      query(collection(db, 'jobs'), ...constraints),
       (snap) => {
-        const rows = snap.docs
-          .map((d) => normalizeJobRecord(d.id, d.data() as Record<string, unknown>))
-          .sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt));
-        setJobs(rows);
-        markLoaded('j');
+        const hasMore = snap.docs.length > DEFAULT_PAGE_SIZE;
+        const pageDocs = hasMore ? snap.docs.slice(0, DEFAULT_PAGE_SIZE) : snap.docs;
+        setJobsPage1(pageDocs.map((d) => normalizeJobRecord(d.id, d.data() as Record<string, unknown>)));
+        if (!jobsHasExtraRef.current) {
+          setJobsCursor(pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null);
+          setJobsHasMore(hasMore);
+        }
+        setDataLoading(false);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'jobs')
     );
+    return unsubJobs;
+  }, [authReady, uid, activeTab, jobStatusFilter, jobTypeFilter]);
+
+  // Active-tab-scoped real-time listener for Clients page 1 (server-sorted, 25 docs)
+  useEffect(() => {
+    if (!authReady || !uid || activeTab !== 'clients') return;
+    clientsHasExtraRef.current = false;
+    setClientsExtra([]);
+    setClientsCursor(null);
+
+    const constraints: QueryConstraint[] = [where('ownerId', '==', uid)];
+    if (clientTypeFilter !== 'All') {
+      constraints.push(where('relationshipType', '==', clientTypeFilter));
+    }
+    constraints.push(
+      orderBy('updatedAt', 'desc'),
+      orderBy(documentId()),
+      limit(DEFAULT_PAGE_SIZE + 1)
+    );
 
     const unsubClients = onSnapshot(
-      query(collection(db, 'clients'), where('ownerId', '==', uid), limit(100)),
+      query(collection(db, 'clients'), ...constraints),
       (snap) => {
-        const rows = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Client, 'id'>) }))
-          .sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt));
-        setClients(rows);
-        markLoaded('cl');
+        const hasMore = snap.docs.length > DEFAULT_PAGE_SIZE;
+        const pageDocs = hasMore ? snap.docs.slice(0, DEFAULT_PAGE_SIZE) : snap.docs;
+        setClientsPage1(pageDocs.map((d) => ({ id: d.id, ...(d.data() as Omit<Client, 'id'>) })));
+        if (!clientsHasExtraRef.current) {
+          setClientsCursor(pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null);
+          setClientsHasMore(hasMore);
+        }
+        setDataLoading(false);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'clients')
     );
+    return unsubClients;
+  }, [authReady, uid, activeTab, clientTypeFilter]);
 
-    const unsubSubmissions = onSnapshot(
-      query(collection(db, 'submissions'), where('ownerId', '==', uid), limit(100)),
+  // Active-tab-scoped real-time listener for Contacts page 1 (server-sorted by fullName, 25 docs)
+  useEffect(() => {
+    if (!authReady || !uid || activeTab !== 'contacts') return;
+    contactsHasExtraRef.current = false;
+    setContactsExtra([]);
+    setContactsCursor(null);
+
+    const constraints: QueryConstraint[] = [where('ownerId', '==', uid)];
+    if (contactClientFilter !== 'All') {
+      constraints.push(where('clientId', '==', contactClientFilter));
+    }
+    constraints.push(
+      orderBy('fullName', 'asc'),
+      orderBy(documentId()),
+      limit(DEFAULT_PAGE_SIZE + 1)
+    );
+
+    const unsubContacts = onSnapshot(
+      query(collection(db, 'contacts'), ...constraints),
       (snap) => {
-        const rows = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Submission, 'id'>) }))
-          .sort((a, b) => toMillis(b.submittedAt) - toMillis(a.submittedAt));
-        setSubmissions(rows);
+        const hasMore = snap.docs.length > DEFAULT_PAGE_SIZE;
+        const pageDocs = hasMore ? snap.docs.slice(0, DEFAULT_PAGE_SIZE) : snap.docs;
+        setContactsPage1(
+          pageDocs.map((d) => normalizeContactRecord(d.id, d.data() as Record<string, unknown>))
+        );
+        if (!contactsHasExtraRef.current) {
+          setContactsCursor(pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null);
+          setContactsHasMore(hasMore);
+        }
+        setDataLoading(false);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'contacts')
+    );
+    return unsubContacts;
+  }, [authReady, uid, activeTab, contactClientFilter]);
+
+  // Submissions listener only while on Jobs tab or viewing Candidate/Job drawers
+  const needsSubmissionsLive =
+    activeTab === 'jobs' || Boolean(workspaceJobId) || editingCandidate !== undefined;
+  useEffect(() => {
+    if (!authReady || !uid || !needsSubmissionsLive) return;
+    const unsubSubmissions = onSnapshot(
+      query(
+        collection(db, 'submissions'),
+        where('ownerId', '==', uid),
+        orderBy('submittedAt', 'desc'),
+        orderBy(documentId()),
+        limit(DEFAULT_PAGE_SIZE)
+      ),
+      (snap) => {
+        setSubmissions(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Submission, 'id'>) })));
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'submissions')
     );
+    return unsubSubmissions;
+  }, [authReady, uid, needsSubmissionsLive]);
 
+  // Email Templates listener only when Templates modal, Submission modal, or Job drawer is open
+  const needsEmailTemplatesLive =
+    showEmailTemplatesModal || Boolean(directSubmission) || Boolean(workspaceJobId);
+  useEffect(() => {
+    if (!authReady || !uid || !needsEmailTemplatesLive) return;
     const unsubTemplates = onSnapshot(
-      query(collection(db, 'emailTemplates'), where('ownerId', '==', uid), limit(50)),
+      query(
+        collection(db, 'emailTemplates'),
+        where('ownerId', '==', uid),
+        orderBy('name', 'asc'),
+        orderBy(documentId()),
+        limit(50)
+      ),
       (snap) => {
-        const rows = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<EmailTemplate, 'id'>) }))
-          .sort((a, b) => a.name.localeCompare(b.name));
-        setEmailTemplates(rows);
+        setEmailTemplates(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EmailTemplate, 'id'>) })));
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'emailTemplates')
     );
+    return unsubTemplates;
+  }, [authReady, uid, needsEmailTemplatesLive]);
 
+  // Document Templates listener only while on Document Studio tab
+  useEffect(() => {
+    if (!authReady || !uid || activeTab !== 'resume') return;
     const unsubDocTemplates = onSnapshot(
-      query(collection(db, 'documentTemplates'), where('ownerId', '==', uid), limit(30)),
+      query(
+        collection(db, 'documentTemplates'),
+        where('ownerId', '==', uid),
+        orderBy('name', 'asc'),
+        orderBy(documentId()),
+        limit(30)
+      ),
       (snap) => {
         const rows = snap.docs
           .map((d) => normalizeDocumentTemplateRecord(d.id, d.data() as Record<string, unknown>))
@@ -379,40 +608,192 @@ export default function App() {
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'documentTemplates')
     );
+    return unsubDocTemplates;
+  }, [authReady, uid, activeTab]);
 
-    const unsubContacts = onSnapshot(
-      query(collection(db, 'contacts'), where('ownerId', '==', uid), limit(100)),
-      (snap) => {
-        const rows = snap.docs
-          .map((d) => normalizeContactRecord(d.id, d.data() as Record<string, unknown>))
-          .sort((a, b) => a.fullName.localeCompare(b.fullName));
-        setContacts(rows);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'contacts')
-    );
+  // On-demand hydration of secondary dropdown/modal datasets without keeping idle listeners open
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    let cancelled = false;
 
-    const unsubActivities = onSnapshot(
-      query(collection(db, 'activities'), where('ownerId', '==', uid), limit(30)),
-      (snap) => {
-        const rows = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Activity, 'id'>) }))
-          .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
-        setActivities(rows);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'activities')
-    );
+    const hydrateSecondary = async () => {
+      const needCandidates =
+        (activeTab === 'resume' || Boolean(workspaceJobId)) && candidatesPage1.length === 0;
+      const needJobs =
+        (activeTab === 'candidates' ||
+          activeTab === 'clients' ||
+          activeTab === 'resume' ||
+          showCvUploadModal ||
+          Boolean(candidatePendingJobSelect) ||
+          editingCandidate !== undefined) &&
+        jobsPage1.length === 0;
+      const needClients =
+        (activeTab === 'jobs' ||
+          activeTab === 'contacts' ||
+          Boolean(editingJob) ||
+          Boolean(editingContact) ||
+          Boolean(workspaceJobId) ||
+          Boolean(directSubmission)) &&
+        clientsPage1.length === 0;
+      const needContacts =
+        (activeTab === 'clients' ||
+          Boolean(editingClient) ||
+          Boolean(workspaceJobId) ||
+          Boolean(directSubmission)) &&
+        contactsPage1.length === 0;
 
-    return () => {
-      unsubCandidates();
-      unsubJobs();
-      unsubClients();
-      unsubContacts();
-      unsubSubmissions();
-      unsubTemplates();
-      unsubDocTemplates();
-      unsubActivities();
+      const tasks: Promise<void>[] = [];
+      if (needCandidates) {
+        tasks.push(
+          fetchCandidatesPage(uid).then((res) => {
+            if (cancelled) return;
+            setCandidatesPage1(res.items);
+            setCandidatesCursor(res.lastDoc);
+            setCandidatesHasMore(res.hasMore);
+          })
+        );
+      }
+      if (needJobs) {
+        tasks.push(
+          fetchJobsPage(uid).then((res) => {
+            if (cancelled) return;
+            setJobsPage1(res.items);
+            setJobsCursor(res.lastDoc);
+            setJobsHasMore(res.hasMore);
+          })
+        );
+      }
+      if (needClients) {
+        tasks.push(
+          fetchClientsPage(uid).then((res) => {
+            if (cancelled) return;
+            setClientsPage1(res.items);
+            setClientsCursor(res.lastDoc);
+            setClientsHasMore(res.hasMore);
+          })
+        );
+      }
+      if (needContacts) {
+        tasks.push(
+          fetchContactsPage(uid).then((res) => {
+            if (cancelled) return;
+            setContactsPage1(res.items);
+            setContactsCursor(res.lastDoc);
+            setContactsHasMore(res.hasMore);
+          })
+        );
+      }
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
+      }
     };
-  }, [authReady, uid]);
+
+    void hydrateSecondary();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authReady,
+    uid,
+    activeTab,
+    showCvUploadModal,
+    editingJob,
+    editingContact,
+    editingClient,
+    editingCandidate,
+    workspaceJobId,
+    candidatePendingJobSelect,
+    directSubmission,
+    candidatesPage1.length,
+    jobsPage1.length,
+    clientsPage1.length,
+    contactsPage1.length,
+  ]);
+
+  const handleLoadMoreCandidates = async () => {
+    if (!uid || !candidatesHasMore || !candidatesCursor || loadingMoreCandidates) return;
+    setLoadingMoreCandidates(true);
+    try {
+      const res = await fetchCandidatesPage(uid, {
+        pageSize: DEFAULT_PAGE_SIZE,
+        cursor: candidatesCursor,
+        stageFilter: candidateStageFilter as CandidateStage | 'All',
+      });
+      candidatesHasExtraRef.current = true;
+      setCandidatesExtra((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        return [...prev, ...res.items.filter((item) => !seen.has(item.id))];
+      });
+      setCandidatesCursor(res.lastDoc);
+      setCandidatesHasMore(res.hasMore);
+    } finally {
+      setLoadingMoreCandidates(false);
+    }
+  };
+
+  const handleLoadMoreJobs = async () => {
+    if (!uid || !jobsHasMore || !jobsCursor || loadingMoreJobs) return;
+    setLoadingMoreJobs(true);
+    try {
+      const res = await fetchJobsPage(uid, {
+        pageSize: DEFAULT_PAGE_SIZE,
+        cursor: jobsCursor,
+        statusFilter: jobStatusFilter,
+        jobTypeFilter,
+      });
+      jobsHasExtraRef.current = true;
+      setJobsExtra((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        return [...prev, ...res.items.filter((item) => !seen.has(item.id))];
+      });
+      setJobsCursor(res.lastDoc);
+      setJobsHasMore(res.hasMore);
+    } finally {
+      setLoadingMoreJobs(false);
+    }
+  };
+
+  const handleLoadMoreClients = async () => {
+    if (!uid || !clientsHasMore || !clientsCursor || loadingMoreClients) return;
+    setLoadingMoreClients(true);
+    try {
+      const res = await fetchClientsPage(uid, {
+        pageSize: DEFAULT_PAGE_SIZE,
+        cursor: clientsCursor,
+        relationshipTypeFilter: clientTypeFilter,
+      });
+      clientsHasExtraRef.current = true;
+      setClientsExtra((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        return [...prev, ...res.items.filter((item) => !seen.has(item.id))];
+      });
+      setClientsCursor(res.lastDoc);
+      setClientsHasMore(res.hasMore);
+    } finally {
+      setLoadingMoreClients(false);
+    }
+  };
+
+  const handleLoadMoreContacts = async () => {
+    if (!uid || !contactsHasMore || !contactsCursor || loadingMoreContacts) return;
+    setLoadingMoreContacts(true);
+    try {
+      const res = await fetchContactsPage(uid, {
+        pageSize: DEFAULT_PAGE_SIZE,
+        cursor: contactsCursor,
+        clientIdFilter: contactClientFilter,
+      });
+      contactsHasExtraRef.current = true;
+      setContactsExtra((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        return [...prev, ...res.items.filter((item) => !seen.has(item.id))];
+      });
+      setContactsCursor(res.lastDoc);
+      setContactsHasMore(res.hasMore);
+    } finally {
+      setLoadingMoreContacts(false);
+    }
+  };
 
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
@@ -435,6 +816,7 @@ export default function App() {
     setSeeding(true);
     try {
       await seedSampleAgencyData(uid);
+      await refreshMetricsAndOverview();
     } finally {
       setSeeding(false);
     }
@@ -444,7 +826,7 @@ export default function App() {
     if (!uid) return;
     setClearingDb(true);
     try {
-      const { deletedCount } = await clearAllDatabaseContent(uid, user?.email);
+      const { deletedCount } = await clearAllDatabaseContent(uid);
       setConfirmClearAll(false);
       setWorkspaceJobId(null);
       setEditingCandidate(undefined);
@@ -452,6 +834,18 @@ export default function App() {
       setEditingContact(null);
       setEditingJob(null);
       setResumeCandidateId('');
+      setCandidatesPage1([]);
+      setCandidatesExtra([]);
+      setJobsPage1([]);
+      setJobsExtra([]);
+      setClientsPage1([]);
+      setClientsExtra([]);
+      setContactsPage1([]);
+      setContactsExtra([]);
+      setSubmissions([]);
+      setEmailTemplates([]);
+      setDocumentTemplates([]);
+      await refreshMetricsAndOverview();
       setClearStatusMessage(`Cleared ${deletedCount} database record(s).`);
       setTimeout(() => setClearStatusMessage(null), 5000);
     } finally {
@@ -552,38 +946,86 @@ export default function App() {
     });
   }, [contacts, clients, contactSearch, contactClientFilter]);
 
-  // Metrics
-  const activeCandidatesCount = candidates.filter((c) => c.stage !== 'Archived').length;
-  const openJobsCount = jobs.filter((j) => ['Open', 'Interviewing', 'Offer Pending'].includes(j.status)).length;
-  const liveJobsCount = jobs.filter((j) => j.jobType === 'Live Job' && j.status !== 'Archived').length;
-  const leadJobsCount = jobs.filter((j) => j.jobType === 'Lead' && j.status !== 'Archived').length;
-  const activeCustomersCount = clients.filter((c) => c.relationshipType === 'Customer').length;
-  const activeLeads = clients.filter((c) => c.relationshipType === 'Lead');
-  const leadPipelineValue = activeLeads.reduce((acc, c) => acc + (c.estimatedDealValue || 0), 0);
-  const totalBookValue = clients
-    .filter((c) => c.pipelineStage !== 'Inactive')
-    .reduce((acc, c) => acc + (c.estimatedDealValue || 0), 0);
-
-  const upcomingFollowUps = useMemo(() => {
-    return clients
-      .filter((c) => c.nextFollowUp && c.pipelineStage !== 'Inactive')
-      .sort((a, b) => a.nextFollowUp.localeCompare(b.nextFollowUp))
-      .slice(0, 5);
-  }, [clients]);
+  // Metrics (server-side count/sum aggregations with local fallback)
+  const activeCandidatesCount =
+    metrics?.activeCandidates ?? candidates.filter((c) => c.stage !== 'Archived').length;
+  const openJobsCount =
+    metrics?.openJobs ??
+    jobs.filter((j) => ['Open', 'Interviewing', 'Offer Pending'].includes(j.status)).length;
+  const liveJobsCount =
+    metrics?.liveJobs ?? jobs.filter((j) => j.jobType === 'Live Job' && j.status !== 'Archived').length;
+  const leadJobsCount =
+    metrics?.leadJobs ?? jobs.filter((j) => j.jobType === 'Lead' && j.status !== 'Archived').length;
+  const totalClientsCount = metrics?.totalClients ?? clients.length;
+  const activeCustomersCount =
+    metrics?.customersCount ?? clients.filter((c) => c.relationshipType === 'Customer').length;
+  const activeLeadsCount =
+    metrics?.leadsCount ?? clients.filter((c) => c.relationshipType === 'Lead').length;
+  const totalContactsCount = metrics?.totalContacts ?? contacts.length;
+  const totalSubmissionsCount = metrics?.totalSubmissions ?? submissions.length;
+  const leadPipelineValue =
+    metrics?.leadPipelineValue ??
+    clients
+      .filter((c) => c.relationshipType === 'Lead')
+      .reduce((acc, c) => acc + (c.estimatedDealValue || 0), 0);
+  const totalBookValue =
+    metrics?.totalBookValue ??
+    clients
+      .filter((c) => c.pipelineStage !== 'Inactive')
+      .reduce((acc, c) => acc + (c.estimatedDealValue || 0), 0);
 
   const isEmptyWorkspace =
     !dataLoading &&
-    candidates.length === 0 &&
-    jobs.length === 0 &&
-    clients.length === 0 &&
-    contacts.length === 0;
+    (metrics
+      ? metrics.totalCandidates === 0 &&
+        metrics.totalJobs === 0 &&
+        metrics.totalClients === 0 &&
+        metrics.totalContacts === 0
+      : candidates.length === 0 &&
+        jobs.length === 0 &&
+        clients.length === 0 &&
+        contacts.length === 0);
 
   const hasBundledCapeTownExport = useMemo(
     () => clients.some((c) => c.id === 'placements24' || c.companyName === 'Placements24'),
     [clients]
   );
 
+  const openImportModal = (
+    mode: 'talent_hub' | 'crm_csv' | 'zoho_csv' = 'talent_hub',
+    entityHint: 'clients' | 'contacts' | 'jobs' | null = null
+  ) => {
+    setTalentHubInitialAssetUrl(null);
+    setImportModalMode(mode);
+    setCrmCsvEntityHint(entityHint);
+    if (uid) {
+      void Promise.all([
+        clientsPage1.length === 0
+          ? fetchClientsPage(uid, { pageSize: 100 }).then((r) => setClientsPage1(r.items))
+          : Promise.resolve(),
+        contactsPage1.length === 0
+          ? fetchContactsPage(uid, { pageSize: 100 }).then((r) => setContactsPage1(r.items))
+          : Promise.resolve(),
+        jobsPage1.length === 0
+          ? fetchJobsPage(uid, { pageSize: 100 }).then((r) => setJobsPage1(r.items))
+          : Promise.resolve(),
+        candidatesPage1.length === 0
+          ? fetchCandidatesPage(uid, { pageSize: 100 }).then((r) => setCandidatesPage1(r.items))
+          : Promise.resolve(),
+        submissions.length === 0
+          ? fetchSubmissionsPage(uid, { pageSize: 100 }).then((r) => setSubmissions(r.items))
+          : Promise.resolve(),
+        emailTemplates.length === 0
+          ? fetchEmailTemplatesOnce(uid).then((rows) => setEmailTemplates(rows))
+          : Promise.resolve(),
+      ]);
+    }
+    setShowTalentHubImportModal(true);
+  };
+
   const openBundledTalentHubExport = () => {
+    setImportModalMode('talent_hub');
+    setCrmCsvEntityHint(null);
     setTalentHubInitialAssetUrl(BUNDLED_TALENT_HUB_EXPORT_URL);
     setShowTalentHubImportModal(true);
   };
@@ -653,8 +1095,8 @@ export default function App() {
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'candidates', label: 'Candidates', icon: Users, count: activeCandidatesCount },
     { id: 'jobs', label: 'Jobs & Matching', icon: Briefcase, count: openJobsCount },
-    { id: 'clients', label: 'Clients & Leads', icon: Building2, count: clients.length },
-    { id: 'contacts', label: 'Contacts', icon: BookUser, count: contacts.length },
+    { id: 'clients', label: 'Clients & Leads', icon: Building2, count: totalClientsCount },
+    { id: 'contacts', label: 'Contacts', icon: BookUser, count: totalContactsCount },
     { id: 'resume', label: 'Document Studio', icon: FileText },
   ];
 
@@ -738,7 +1180,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setMobileMenuOpen(false);
-              setShowTalentHubImportModal(true);
+              openImportModal('talent_hub', null);
             }}
             className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
           >
@@ -862,7 +1304,7 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => setShowTalentHubImportModal(true)}
+              onClick={() => openImportModal('talent_hub', null)}
               className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
@@ -923,10 +1365,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setTalentHubInitialAssetUrl(null);
-                    setShowTalentHubImportModal(true);
-                  }}
+                  onClick={() => openImportModal('talent_hub', null)}
                   className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -988,8 +1427,10 @@ export default function App() {
                     {dataLoading ? '—' : activeCandidatesCount}
                   </p>
                   <p className="mt-1 text-xs text-slate-500 tabular-nums">
-                    {candidates.filter((c) => c.stage === 'Submitted').length} submitted ·{' '}
-                    {candidates.filter((c) => c.stage === 'Interviewing' || c.stage === 'Offer').length} interviewing/offer
+                    {metrics?.stageCounts.Submitted ?? candidates.filter((c) => c.stage === 'Submitted').length} submitted ·{' '}
+                    {(metrics?.stageCounts.Interviewing ?? 0) + (metrics?.stageCounts.Offer ?? 0) ||
+                      candidates.filter((c) => c.stage === 'Interviewing' || c.stage === 'Offer').length}{' '}
+                    interviewing/offer
                   </p>
                 </div>
 
@@ -999,17 +1440,17 @@ export default function App() {
                     {dataLoading ? '—' : `${liveJobsCount} / ${leadJobsCount}`}
                   </p>
                   <p className="mt-1 text-xs text-slate-500 tabular-nums">
-                    {submissions.length} total client submissions logged
+                    {totalSubmissionsCount} total client submissions logged
                   </p>
                 </div>
 
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
                   <p className="text-xs font-medium text-slate-500">Customers, Leads &amp; Contacts</p>
                   <p className="mt-2 text-2xl font-bold text-slate-900 font-mono-tabular">
-                    {dataLoading ? '—' : `${activeCustomersCount} / ${activeLeads.length}`}
+                    {dataLoading ? '—' : `${activeCustomersCount} / ${activeLeadsCount}`}
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Active customers · prospective leads · {contacts.length} contacts
+                    Active customers · prospective leads · {totalContactsCount} contacts
                   </p>
                 </div>
 
@@ -1043,7 +1484,9 @@ export default function App() {
 
                     <div className="divide-y divide-slate-100">
                       {CANDIDATE_STAGES.filter((st) => st !== 'Archived').map((stage) => {
-                        const count = candidates.filter((c) => c.stage === stage).length;
+                        const count =
+                          metrics?.stageCounts[stage] ??
+                          candidates.filter((c) => c.stage === stage).length;
                         const pct = activeCandidatesCount > 0 ? Math.round((count / activeCandidatesCount) * 100) : 0;
                         return (
                           <button
@@ -1328,16 +1771,16 @@ export default function App() {
                                   <select
                                     aria-label={`Stage for ${cand.fullName}`}
                                     value={cand.stage}
-                                    onChange={(e) =>
-                                      updateCandidateStage({
+                                    onChange={(e) => {
+                                      void updateCandidateStage({
                                         ownerId: uid!,
                                         candidateId: cand.id,
                                         candidateName: cand.fullName,
                                         stage: e.target.value as CandidateStage,
                                         assignedJobId: cand.assignedJobId,
                                         assignedClientName: cand.assignedClientName,
-                                      })
-                                    }
+                                      }).then(() => refreshMetricsAndOverview());
+                                    }}
                                     className={`text-xs font-medium bg-transparent border border-slate-200 rounded-md px-2 py-1 focus:outline-none focus:ring-2 focus:ring-blue-600/20 ${STAGE_TEXT_COLORS[cand.stage]}`}
                                   >
                                     {CANDIDATE_STAGES.map((st) => (
@@ -1392,8 +1835,22 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
+                  <PaginationFooter
+                    loadedCount={candidates.length}
+                    filteredCount={filteredCandidates.length}
+                    totalCount={
+                      candidateStageFilter === 'All'
+                        ? metrics?.totalCandidates
+                        : metrics?.stageCounts[candidateStageFilter as CandidateStage]
+                    }
+                    hasMore={candidatesHasMore}
+                    loading={loadingMoreCandidates}
+                    onLoadMore={handleLoadMoreCandidates}
+                    label="candidates"
+                  />
                 </div>
               ) : (
+                <div className="space-y-4">
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-6 gap-4 items-start">
                   {CANDIDATE_STAGES.filter((st) => st !== 'Archived').map((stage) => {
                     const colItems = filteredCandidates.filter((c) => c.stage === stage);
@@ -1439,16 +1896,16 @@ export default function App() {
                                   <select
                                     aria-label={`Move ${cand.fullName}`}
                                     value={cand.stage}
-                                    onChange={(e) =>
-                                      updateCandidateStage({
+                                    onChange={(e) => {
+                                      void updateCandidateStage({
                                         ownerId: uid!,
                                         candidateId: cand.id,
                                         candidateName: cand.fullName,
                                         stage: e.target.value as CandidateStage,
                                         assignedJobId: cand.assignedJobId,
                                         assignedClientName: cand.assignedClientName,
-                                      })
-                                    }
+                                      }).then(() => refreshMetricsAndOverview());
+                                    }}
                                     className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5 max-w-[105px]"
                                   >
                                     {CANDIDATE_STAGES.map((st) => (
@@ -1496,6 +1953,22 @@ export default function App() {
                     );
                   })}
                 </div>
+                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                  <PaginationFooter
+                    loadedCount={candidates.length}
+                    filteredCount={filteredCandidates.length}
+                    totalCount={
+                      candidateStageFilter === 'All'
+                        ? metrics?.totalCandidates
+                        : metrics?.stageCounts[candidateStageFilter as CandidateStage]
+                    }
+                    hasMore={candidatesHasMore}
+                    loading={loadingMoreCandidates}
+                    onLoadMore={handleLoadMoreCandidates}
+                    label="candidates"
+                  />
+                </div>
+                </div>
               )}
             </div>
           )}
@@ -1534,7 +2007,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1 overflow-x-auto">
+                <div className="flex items-center gap-1.5 overflow-x-auto">
                   {['All', 'Open', 'Interviewing', 'Offer Pending', 'Filled', 'On Hold'].map((st) => (
                     <button
                       key={st}
@@ -1549,6 +2022,14 @@ export default function App() {
                       {st}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    onClick={() => openImportModal('crm_csv', 'jobs')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 ml-1"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 text-blue-700" />
+                    Import CSV
+                  </button>
                 </div>
               </div>
 
@@ -1556,16 +2037,26 @@ export default function App() {
                 <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
                   <p className="text-sm font-semibold text-slate-900">No job requisitions found</p>
                   <p className="text-xs text-slate-500 mt-1">
-                    Create a Live Job or Lead linked to a CRM company to search database matches and submit candidates.
+                    Create a Live Job or Lead linked to a CRM company, or import a Jobs CSV.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setEditingJob({ job: null })}
-                    className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Create Job Requisition
-                  </button>
+                  <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setEditingJob({ job: null })}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Create Job Requisition
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openImportModal('crm_csv', 'jobs')}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-blue-700" />
+                      Import Jobs CSV
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -1628,9 +2119,13 @@ export default function App() {
                                 <select
                                   aria-label={`Status for ${job.title}`}
                                   value={job.status}
-                                  onChange={(e) =>
-                                    updateJobStatus(job.id, e.target.value as JobStatus, job.priority)
-                                  }
+                                  onChange={(e) => {
+                                    void updateJobStatus(
+                                      job.id,
+                                      e.target.value as JobStatus,
+                                      job.priority
+                                    ).then(() => refreshMetricsAndOverview());
+                                  }}
                                   className={`text-xs font-medium bg-transparent border border-slate-200 rounded-md px-2 py-1 ${JOB_STATUS_COLORS[job.status]}`}
                                 >
                                   <option value="Open">Open</option>
@@ -1666,6 +2161,23 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
+                  <PaginationFooter
+                    loadedCount={jobs.length}
+                    filteredCount={filteredJobs.length}
+                    totalCount={
+                      jobStatusFilter === 'All' && jobTypeFilter === 'All'
+                        ? metrics?.totalJobs
+                        : jobStatusFilter === 'All' && jobTypeFilter === 'Live Job'
+                          ? metrics?.liveJobs
+                          : jobStatusFilter === 'All' && jobTypeFilter === 'Lead'
+                            ? metrics?.leadJobs
+                            : undefined
+                    }
+                    hasMore={jobsHasMore}
+                    loading={loadingMoreJobs}
+                    onLoadMore={handleLoadMoreJobs}
+                    label="jobs"
+                  />
                 </div>
               )}
             </div>
@@ -1686,25 +2198,35 @@ export default function App() {
                   />
                 </div>
 
-                <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start sm:self-auto">
-                  {(['All', 'Customer', 'Lead'] as const).map((type) => (
-                    <button
-                      key={type}
-                      type="button"
-                      onClick={() => setClientTypeFilter(type)}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                        clientTypeFilter === type
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {type === 'All'
-                        ? `All (${clients.length})`
-                        : type === 'Customer'
-                          ? `Customers (${activeCustomersCount})`
-                          : `Leads (${activeLeads.length})`}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+                  <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                    {(['All', 'Customer', 'Lead'] as const).map((type) => (
+                      <button
+                        key={type}
+                        type="button"
+                        onClick={() => setClientTypeFilter(type)}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                          clientTypeFilter === type
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {type === 'All'
+                          ? `All (${totalClientsCount})`
+                          : type === 'Customer'
+                            ? `Customers (${activeCustomersCount})`
+                            : `Leads (${activeLeadsCount})`}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openImportModal('crm_csv', 'clients')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 text-blue-700" />
+                    Import CSV
+                  </button>
                 </div>
               </div>
 
@@ -1712,16 +2234,26 @@ export default function App() {
                 <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
                   <p className="text-sm font-semibold text-slate-900">No customers or leads found</p>
                   <p className="text-xs text-slate-500 mt-1">
-                    Add prospective client leads to track outreach and convert them into active hiring customers.
+                    Add prospective client leads to track outreach, or import a Clients CSV.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setEditingClient({ client: null, defaultType: 'Lead' })}
-                    className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Add Customer or Lead
-                  </button>
+                  <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setEditingClient({ client: null, defaultType: 'Lead' })}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Customer or Lead
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openImportModal('crm_csv', 'clients')}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-blue-700" />
+                      Import Clients CSV
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -1800,59 +2332,74 @@ export default function App() {
                               </td>
                               <td className="py-3 px-4 text-right">
                                 <div className="inline-flex items-center gap-2.5">
-                                  {acc.relationshipType === 'Lead' && (
+                                    {acc.relationshipType === 'Lead' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void updateClientStage({
+                                            ownerId: uid!,
+                                            clientId: acc.id,
+                                            companyName: acc.companyName,
+                                            relationshipType: 'Customer',
+                                            pipelineStage: 'Active Client',
+                                            nextFollowUp: acc.nextFollowUp,
+                                            isConversion: true,
+                                          }).then(() => refreshMetricsAndOverview());
+                                        }}
+                                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap"
+                                      >
+                                        <UserCheck className="w-3.5 h-3.5" />
+                                        Convert
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
-                                      onClick={() =>
-                                        updateClientStage({
-                                          ownerId: uid!,
-                                          clientId: acc.id,
-                                          companyName: acc.companyName,
-                                          relationshipType: 'Customer',
-                                          pipelineStage: 'Active Client',
-                                          nextFollowUp: acc.nextFollowUp,
-                                          isConversion: true,
-                                        })
-                                      }
-                                      className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap"
+                                      onClick={() => setEditingContact({ contact: null, defaultClientId: acc.id })}
+                                      className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
                                     >
-                                      <UserCheck className="w-3.5 h-3.5" />
-                                      Convert
+                                      + Contact
                                     </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingContact({ contact: null, defaultClientId: acc.id })}
-                                    className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
-                                  >
-                                    + Contact
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingJob({ job: null, defaultClientId: acc.id })}
-                                    className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
-                                  >
-                                    + Job
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingClient({ client: acc })}
-                                    className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
-                                  >
-                                    Edit
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingJob({ job: null, defaultClientId: acc.id })}
+                                      className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                                    >
+                                      + Job
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingClient({ client: acc })}
+                                      className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                                    >
+                                      Edit
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    <PaginationFooter
+                      loadedCount={clients.length}
+                      filteredCount={filteredClients.length}
+                      totalCount={
+                        clientTypeFilter === 'All'
+                          ? metrics?.totalClients
+                          : clientTypeFilter === 'Customer'
+                            ? metrics?.customersCount
+                            : metrics?.leadsCount
+                      }
+                      hasMore={clientsHasMore}
+                      loading={loadingMoreClients}
+                      onLoadMore={handleLoadMoreClients}
+                      label="accounts"
+                    />
                   </div>
-                </div>
-              )}
-            </div>
-          )}
+                )}
+              </div>
+            )}
 
           {/* CONTACTS TAB */}
           {activeTab === 'contacts' && (
@@ -1869,14 +2416,14 @@ export default function App() {
                   />
                 </div>
 
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <select
                     aria-label="Filter contacts by company"
                     value={contactClientFilter}
                     onChange={(e) => setContactClientFilter(e.target.value)}
                     className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
                   >
-                    <option value="All">All Companies ({contacts.length})</option>
+                    <option value="All">All Companies ({totalContactsCount})</option>
                     {[...clients]
                       .sort((a, b) => a.companyName.localeCompare(b.companyName))
                       .map((c) => (
@@ -1885,46 +2432,74 @@ export default function App() {
                         </option>
                       ))}
                   </select>
+                  <button
+                    type="button"
+                    onClick={() => openImportModal('crm_csv', 'contacts')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 text-blue-700" />
+                    Import CSV
+                  </button>
                 </div>
               </div>
 
-              {clients.length === 0 ? (
+              {totalClientsCount === 0 && clients.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
                   <p className="text-sm font-semibold text-slate-900">
                     Add a Client or Company before creating contacts
                   </p>
                   <p className="text-xs text-slate-500 mt-1">
-                    Every contact in Expertism must always be associated with an existing client or company account.
+                    Every contact in Expertism links to a client account — import a Contacts CSV (with company names) to auto-create parent companies automatically.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setEditingClient({ client: null, defaultType: 'Lead' })}
-                    className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Add Client / Lead
-                  </button>
+                  <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setEditingClient({ client: null, defaultType: 'Lead' })}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Client / Lead
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openImportModal('crm_csv', 'contacts')}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-blue-700" />
+                      Import Contacts CSV
+                    </button>
+                  </div>
                 </div>
               ) : filteredContacts.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
                   <p className="text-sm font-semibold text-slate-900">No contacts found</p>
                   <p className="text-xs text-slate-500 mt-1">
-                    Add stakeholder contacts linked directly to your CRM customers and leads.
+                    Add stakeholder contacts linked directly to your CRM customers and leads, or import a Contacts CSV.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEditingContact({
-                        contact: null,
-                        defaultClientId:
-                          contactClientFilter !== 'All' ? contactClientFilter : undefined,
-                      })
-                    }
-                    className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Add Contact
-                  </button>
+                  <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingContact({
+                          contact: null,
+                          defaultClientId:
+                            contactClientFilter !== 'All' ? contactClientFilter : undefined,
+                        })
+                      }
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Contact
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openImportModal('crm_csv', 'contacts')}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-blue-700" />
+                      Import Contacts CSV
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -2015,6 +2590,15 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
+                  <PaginationFooter
+                    loadedCount={contacts.length}
+                    filteredCount={filteredContacts.length}
+                    totalCount={contactClientFilter === 'All' ? metrics?.totalContacts : undefined}
+                    hasMore={contactsHasMore}
+                    loading={loadingMoreContacts}
+                    onLoadMore={handleLoadMoreContacts}
+                    label="contacts"
+                  />
                 </div>
               )}
             </div>
@@ -2043,6 +2627,7 @@ export default function App() {
           onClose={() => setShowCvUploadModal(false)}
           onCandidateSaved={(candidateId, openResume) => {
             setShowCvUploadModal(false);
+            void refreshMetricsAndOverview();
             if (openResume) {
               openResumeForCandidate(candidateId, 'formatted_resume');
             } else {
@@ -2058,7 +2643,10 @@ export default function App() {
           candidate={liveEditingCandidate}
           jobs={jobs}
           submissions={submissions}
-          onClose={() => setEditingCandidate(undefined)}
+          onClose={() => {
+            setEditingCandidate(undefined);
+            void refreshMetricsAndOverview();
+          }}
           onOpenResumeStudio={(id, docType) => openResumeForCandidate(id, docType)}
           onSubmitToClient={(cand) => {
             if (cand.candidateType !== 'Qualified') return;
@@ -2075,7 +2663,10 @@ export default function App() {
           client={editingClient.client}
           contacts={contacts}
           defaultRelationship={editingClient.defaultType}
-          onClose={() => setEditingClient(null)}
+          onClose={() => {
+            setEditingClient(null);
+            void refreshMetricsAndOverview();
+          }}
           onAddContactForClient={(clientId) => {
             setEditingClient(null);
             setEditingContact({ contact: null, defaultClientId: clientId });
@@ -2093,7 +2684,10 @@ export default function App() {
           contact={editingContact.contact}
           clients={clients}
           defaultClientId={editingContact.defaultClientId}
-          onClose={() => setEditingContact(null)}
+          onClose={() => {
+            setEditingContact(null);
+            void refreshMetricsAndOverview();
+          }}
           onCreateCompanyFirst={() => {
             setEditingContact(null);
             setEditingClient({ client: null, defaultType: 'Lead' });
@@ -2107,7 +2701,10 @@ export default function App() {
           job={editingJob.job}
           clients={clients}
           defaultClientId={editingJob.defaultClientId}
-          onClose={() => setEditingJob(null)}
+          onClose={() => {
+            setEditingJob(null);
+            void refreshMetricsAndOverview();
+          }}
         />
       )}
 
@@ -2120,7 +2717,10 @@ export default function App() {
           candidates={candidates}
           submissions={submissions}
           emailTemplates={emailTemplates}
-          onClose={() => setWorkspaceJobId(null)}
+          onClose={() => {
+            setWorkspaceJobId(null);
+            void refreshMetricsAndOverview();
+          }}
           onEditJob={() => setEditingJob({ job: workspaceJob })}
           onOpenCandidate={(cand) => {
             setWorkspaceJobId(null);
@@ -2244,6 +2844,7 @@ export default function App() {
           onClose={() => setDirectSubmission(null)}
           onSubmitted={() => {
             setDirectSubmission(null);
+            void refreshMetricsAndOverview();
           }}
         />
       )}
@@ -2259,8 +2860,11 @@ export default function App() {
       {showTalentHubImportModal && (
         <TalentHubImportModal
           ownerId={uid!}
+          initialMode={importModalMode}
+          initialCsvEntityHint={crmCsvEntityHint}
           existing={{
             clients,
+            contacts,
             jobs,
             candidates,
             submissions,
@@ -2272,11 +2876,67 @@ export default function App() {
           onClearPostMessageNotice={() => setBlockedPostMessageNotice(null)}
           onClose={() => {
             setShowTalentHubImportModal(false);
+            setImportModalMode('talent_hub');
+            setCrmCsvEntityHint(null);
             setTalentHubInitialAssetUrl(null);
             setIncomingPostMessage(null);
             setBlockedPostMessageNotice(null);
+            void refreshMetricsAndOverview();
           }}
         />
+      )}
+    </div>
+  );
+}
+
+interface PaginationFooterProps {
+  loadedCount: number;
+  filteredCount: number;
+  totalCount?: number;
+  hasMore: boolean;
+  loading: boolean;
+  onLoadMore: () => void;
+  label: string;
+}
+
+function PaginationFooter({
+  loadedCount,
+  filteredCount,
+  totalCount,
+  hasMore,
+  loading,
+  onLoadMore,
+  label,
+}: PaginationFooterProps) {
+  if (loadedCount === 0 && !hasMore) return null;
+  const resolvedTotal = typeof totalCount === 'number' ? Math.max(totalCount, loadedCount) : undefined;
+  return (
+    <div className="border-t border-slate-200 bg-slate-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+      <span className="text-slate-500 font-mono-tabular">
+        Showing {filteredCount === loadedCount ? loadedCount : `${filteredCount} matching of ${loadedCount}`}{' '}
+        {resolvedTotal !== undefined ? `of ${resolvedTotal} ` : ''}
+        {label}
+      </span>
+      {hasMore ? (
+        <button
+          type="button"
+          disabled={loading}
+          onClick={onLoadMore}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-white border border-slate-200 rounded-lg hover:bg-blue-50/50 disabled:opacity-60 transition-colors whitespace-nowrap"
+        >
+          {loading ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Loading...
+            </>
+          ) : (
+            `Load ${DEFAULT_PAGE_SIZE} more`
+          )}
+        </button>
+      ) : (
+        <span className="text-slate-400 font-mono-tabular">
+          All {loadedCount} loaded
+        </span>
       )}
     </div>
   );
