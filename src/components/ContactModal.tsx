@@ -1,12 +1,65 @@
 import React, { useMemo, useState } from 'react';
-import { Trash2, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  ExternalLink,
+  Loader2,
+  Mail,
+  Phone,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { auth } from '../firebase';
 import {
   createClientContactRecord,
   deleteClientContactRecord,
+  updateClientContactEnrichment,
   updateClientContactRecord,
   type ClientContactInput,
 } from '../services/firestoreService';
 import { CONTACT_STAGES, type Client, type ClientContact, type ContactStage } from '../types';
+
+type EnrichmentConfidence = 'High' | 'Medium' | 'Low';
+
+interface EnrichedEmailCandidate {
+  value: string;
+  source: string;
+  sourceUrl?: string;
+  confidence: EnrichmentConfidence;
+  note?: string;
+}
+
+interface EnrichedPhoneCandidate {
+  value: string;
+  type: 'work' | 'mobile' | 'unknown';
+  source: string;
+  sourceUrl?: string;
+  confidence: EnrichmentConfidence;
+  note?: string;
+}
+
+interface EnrichmentResponse {
+  summary: string;
+  emails: EnrichedEmailCandidate[];
+  phones: EnrichedPhoneCandidate[];
+  sources: Array<{ url: string; title?: string }>;
+}
+
+const CONFIDENCE_STYLES: Record<EnrichmentConfidence, string> = {
+  High: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  Medium: 'bg-amber-50 text-amber-700 border-amber-200',
+  Low: 'bg-slate-100 text-slate-600 border-slate-200',
+};
+
+function safeExternalUrl(raw?: string): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
 
 interface ContactModalProps {
   ownerId: string;
@@ -93,6 +146,15 @@ export const ContactModal: React.FC<ContactModalProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [enriching, setEnriching] = useState(false);
+  const [applyingEnrichment, setApplyingEnrichment] = useState(false);
+  const [enrichmentResult, setEnrichmentResult] = useState<EnrichmentResponse | null>(null);
+  const [enrichmentError, setEnrichmentError] = useState<string | null>(null);
+  const [enrichmentNotice, setEnrichmentNotice] = useState<string | null>(null);
+  const [selectedEmail, setSelectedEmail] = useState<string>('');
+  const [selectedPhone, setSelectedPhone] = useState<string>('');
+  const [phoneTarget, setPhoneTarget] = useState<'work_phone' | 'mobile'>('work_phone');
+
   const selectedClient = form.client_id
     ? sortedClients.find((c) => c.id === form.client_id) || null
     : null;
@@ -153,6 +215,140 @@ export const ContactModal: React.FC<ContactModalProps> = ({
     }
   };
 
+  const handleEnrich = async () => {
+    const derivedFull =
+      form.full_name.trim() || [form.first_name, form.last_name].filter(Boolean).join(' ').trim();
+    if (!derivedFull) {
+      setEnrichmentError('Enter a contact name before running enrichment.');
+      setEnrichmentNotice(null);
+      return;
+    }
+
+    setEnriching(true);
+    setEnrichmentError(null);
+    setEnrichmentNotice(null);
+    setEnrichmentResult(null);
+    setSelectedEmail('');
+    setSelectedPhone('');
+
+    try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+      if (!idToken) {
+        throw new Error('Please sign in again to enrich contacts.');
+      }
+
+      const response = await fetch('/api/contacts/enrich', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          fullName: derivedFull,
+          companyName: selectedClient?.company_name || '',
+          jobTitle: form.job_title,
+          linkedinUrl: form.linkedin_url,
+          existingEmail: form.email,
+          existingPhone: form.work_phone || form.mobile,
+        }),
+      });
+
+      let payload: Partial<EnrichmentResponse> & { error?: string } = {};
+      try {
+        payload = (await response.json()) as Partial<EnrichmentResponse> & { error?: string };
+      } catch {
+        throw new Error('Enrichment endpoint returned an unreadable response.');
+      }
+
+      if (!response.ok) {
+        throw new Error(payload.error || `Enrichment request failed (${response.status}).`);
+      }
+
+      const emails = Array.isArray(payload.emails) ? payload.emails : [];
+      const phones = Array.isArray(payload.phones) ? payload.phones : [];
+      const sources = Array.isArray(payload.sources) ? payload.sources : [];
+      const summary =
+        typeof payload.summary === 'string' && payload.summary.trim()
+          ? payload.summary.trim()
+          : 'No publicly listed email addresses or phone numbers were found.';
+
+      if (emails.length === 0 && phones.length === 0) {
+        setEnrichmentError(`${summary} Existing contact fields were kept unchanged.`);
+        return;
+      }
+
+      setEnrichmentResult({ summary, emails, phones, sources });
+      setPhoneTarget(phones[0]?.type === 'mobile' ? 'mobile' : 'work_phone');
+    } catch (err) {
+      setEnrichmentError(
+        err instanceof Error
+          ? `${err.message} Existing contact fields were kept unchanged.`
+          : 'Unable to enrich contact right now. Existing contact fields were kept unchanged.'
+      );
+    } finally {
+      setEnriching(false);
+    }
+  };
+
+  const handleApplyEnrichment = async () => {
+    if (!selectedEmail && !selectedPhone) return;
+
+    const patch: { email?: string; work_phone?: string; mobile?: string } = {};
+    if (selectedEmail) patch.email = selectedEmail;
+    if (selectedPhone) {
+      if (phoneTarget === 'mobile') {
+        patch.mobile = selectedPhone;
+      } else {
+        patch.work_phone = selectedPhone;
+      }
+    }
+
+    setApplyingEnrichment(true);
+    setEnrichmentError(null);
+    setEnrichmentNotice(null);
+
+    try {
+      if (contact) {
+        const applied = await updateClientContactEnrichment(contact.id, patch);
+        setForm((prev) => ({
+          ...prev,
+          ...(applied.email !== undefined ? { email: applied.email } : {}),
+          ...(applied.work_phone !== undefined ? { work_phone: applied.work_phone } : {}),
+          ...(applied.mobile !== undefined ? { mobile: applied.mobile } : {}),
+        }));
+      } else {
+        setForm((prev) => ({
+          ...prev,
+          ...(patch.email !== undefined ? { email: patch.email } : {}),
+          ...(patch.work_phone !== undefined ? { work_phone: patch.work_phone } : {}),
+          ...(patch.mobile !== undefined ? { mobile: patch.mobile } : {}),
+        }));
+      }
+
+      const appliedLabels: string[] = [];
+      if (patch.email) appliedLabels.push(`email (${patch.email})`);
+      if (patch.work_phone) appliedLabels.push(`work phone (${patch.work_phone})`);
+      if (patch.mobile) appliedLabels.push(`mobile (${patch.mobile})`);
+
+      setEnrichmentNotice(
+        contact
+          ? `Updated contact in Firestore with ${appliedLabels.join(' and ')}.`
+          : `Applied ${appliedLabels.join(' and ')} to the form. Click Create Contact to save.`
+      );
+      setEnrichmentResult(null);
+      setSelectedEmail('');
+      setSelectedPhone('');
+    } catch (err) {
+      setEnrichmentError(
+        err instanceof Error
+          ? `Failed to save enrichment: ${err.message}`
+          : 'Failed to update contact in Firestore.'
+      );
+    } finally {
+      setApplyingEnrichment(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-[60] bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4">
       <form
@@ -179,6 +375,278 @@ export const ContactModal: React.FC<ContactModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          {enrichmentNotice && (
+            <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border border-emerald-200 bg-emerald-50 text-xs text-emerald-800">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <div className="flex-1">{enrichmentNotice}</div>
+              <button
+                type="button"
+                onClick={() => setEnrichmentNotice(null)}
+                aria-label="Dismiss confirmation"
+                className="text-emerald-700 hover:text-emerald-900"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {enrichmentError && (
+            <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700">
+              <div className="flex-1">{enrichmentError}</div>
+              <button
+                type="button"
+                onClick={() => setEnrichmentError(null)}
+                aria-label="Dismiss enrichment error"
+                className="text-red-600 hover:text-red-900"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {enrichmentResult && (
+            <div className="rounded-lg border border-blue-200 bg-slate-50/90 p-4 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">Enrichment Review</h3>
+                  <p className="text-xs text-slate-600 mt-0.5">{enrichmentResult.summary}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEnrichmentResult(null);
+                    setSelectedEmail('');
+                    setSelectedPhone('');
+                  }}
+                  aria-label="Dismiss enrichment results"
+                  className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {enrichmentResult.emails.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+                    <Mail className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Email Candidates</span>
+                  </div>
+                  <label className="flex items-center gap-2.5 px-3 py-2 rounded-md border border-slate-200 bg-white text-xs cursor-pointer">
+                    <input
+                      type="radio"
+                      name="enrich-email"
+                      checked={selectedEmail === ''}
+                      onChange={() => setSelectedEmail('')}
+                      className="text-blue-700"
+                    />
+                    <span className="text-slate-600">
+                      Keep current{form.email ? `: ${form.email}` : ' (empty)'}
+                    </span>
+                  </label>
+                  {enrichmentResult.emails.map((candidate) => {
+                    const href = safeExternalUrl(candidate.sourceUrl);
+                    const isSelected = selectedEmail === candidate.value;
+                    return (
+                      <label
+                        key={candidate.value}
+                        className={`flex items-start gap-2.5 px-3 py-2 rounded-md border text-xs cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'border-blue-600 bg-blue-50/60'
+                            : 'border-slate-200 bg-white hover:bg-slate-50'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="enrich-email"
+                          checked={isSelected}
+                          onChange={() => setSelectedEmail(candidate.value)}
+                          className="mt-0.5 text-blue-700"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium text-slate-900 break-all">
+                              {candidate.value}
+                            </span>
+                            <span
+                              className={`inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium border rounded ${CONFIDENCE_STYLES[candidate.confidence]}`}
+                            >
+                              {candidate.confidence}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-slate-500">
+                            {href ? (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-1 text-blue-700 hover:underline"
+                              >
+                                {candidate.source}
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            ) : (
+                              <span>{candidate.source}</span>
+                            )}
+                            {candidate.note && <span>· {candidate.note}</span>}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {enrichmentResult.phones.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+                      <Phone className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Phone Candidates</span>
+                    </div>
+                    {selectedPhone && (
+                      <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
+                        <span>Save to:</span>
+                        <select
+                          value={phoneTarget}
+                          onChange={(e) =>
+                            setPhoneTarget(e.target.value as 'work_phone' | 'mobile')
+                          }
+                          className="px-2 py-0.5 text-[11px] bg-white border border-slate-200 rounded"
+                        >
+                          <option value="work_phone">Work Phone</option>
+                          <option value="mobile">Mobile</option>
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                  <label className="flex items-center gap-2.5 px-3 py-2 rounded-md border border-slate-200 bg-white text-xs cursor-pointer">
+                    <input
+                      type="radio"
+                      name="enrich-phone"
+                      checked={selectedPhone === ''}
+                      onChange={() => setSelectedPhone('')}
+                      className="text-blue-700"
+                    />
+                    <span className="text-slate-600">
+                      Keep current
+                      {form.work_phone || form.mobile
+                        ? `: ${[form.work_phone && `Work ${form.work_phone}`, form.mobile && `Mobile ${form.mobile}`]
+                            .filter(Boolean)
+                            .join(' / ')}`
+                        : ' (empty)'}
+                    </span>
+                  </label>
+                  {enrichmentResult.phones.map((candidate) => {
+                    const href = safeExternalUrl(candidate.sourceUrl);
+                    const isSelected = selectedPhone === candidate.value;
+                    return (
+                      <label
+                        key={`${candidate.value}-${candidate.type}`}
+                        className={`flex items-start gap-2.5 px-3 py-2 rounded-md border text-xs cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'border-blue-600 bg-blue-50/60'
+                            : 'border-slate-200 bg-white hover:bg-slate-50'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="enrich-phone"
+                          checked={isSelected}
+                          onChange={() => {
+                            setSelectedPhone(candidate.value);
+                            setPhoneTarget(candidate.type === 'mobile' ? 'mobile' : 'work_phone');
+                          }}
+                          className="mt-0.5 text-blue-700"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium text-slate-900 font-mono-tabular">
+                              {candidate.value}
+                            </span>
+                            {candidate.type !== 'unknown' && (
+                              <span className="text-[10px] uppercase tracking-wide text-slate-500">
+                                {candidate.type}
+                              </span>
+                            )}
+                            <span
+                              className={`inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium border rounded ${CONFIDENCE_STYLES[candidate.confidence]}`}
+                            >
+                              {candidate.confidence}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-slate-500">
+                            {href ? (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-1 text-blue-700 hover:underline"
+                              >
+                                {candidate.source}
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            ) : (
+                              <span>{candidate.source}</span>
+                            )}
+                            {candidate.note && <span>· {candidate.note}</span>}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {enrichmentResult.sources.length > 0 && (
+                <div className="pt-2 border-t border-slate-200 text-[11px] text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-medium text-slate-600">Sources:</span>
+                  {enrichmentResult.sources.map((src) => {
+                    const href = safeExternalUrl(src.url);
+                    if (!href) return null;
+                    return (
+                      <a
+                        key={href}
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-blue-700 hover:underline"
+                      >
+                        {src.title || new URL(href).hostname}
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={applyingEnrichment}
+                  onClick={() => {
+                    setEnrichmentResult(null);
+                    setSelectedEmail('');
+                    setSelectedPhone('');
+                  }}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-lg hover:bg-slate-200/70 transition-colors"
+                >
+                  Dismiss
+                </button>
+                <button
+                  type="button"
+                  disabled={applyingEnrichment || (!selectedEmail && !selectedPhone)}
+                  onClick={handleApplyEnrichment}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 transition-colors"
+                >
+                  {applyingEnrichment && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {applyingEnrichment ? 'Applying...' : 'Apply Selected'}
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="sm:col-span-2">
               <div className="flex items-center justify-between mb-1">
@@ -492,7 +960,20 @@ export const ContactModal: React.FC<ContactModalProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleEnrich}
+              disabled={enriching || saving || applyingEnrichment}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-blue-700 bg-white border border-blue-200 rounded-lg hover:bg-blue-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              {enriching ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Search className="w-4 h-4" />
+              )}
+              {enriching ? 'Enriching...' : 'Enrich'}
+            </button>
             <button
               type="button"
               onClick={onClose}
@@ -502,7 +983,7 @@ export const ContactModal: React.FC<ContactModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={saving}
+              disabled={saving || enriching || applyingEnrichment}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               {saving ? 'Saving...' : contact ? 'Save Contact' : 'Create Contact'}

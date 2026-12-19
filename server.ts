@@ -1780,6 +1780,251 @@ async function startServer() {
     }
   });
 
+  // Authenticated contact enrichment using Gemini Interactions API + Google Search grounding
+  app.post('/api/contacts/enrich', async (req, res) => {
+    try {
+      const authUser = await verifyFirebaseIdToken(req);
+      if (!authUser) {
+        res.status(401).json({ error: 'Authentication required to enrich contacts.' });
+        return;
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        fullName?: unknown;
+        companyName?: unknown;
+        jobTitle?: unknown;
+        linkedinUrl?: unknown;
+        existingEmail?: unknown;
+        existingPhone?: unknown;
+      };
+
+      const fullName = clampString(body.fullName, 160);
+      if (!fullName) {
+        res.status(400).json({ error: 'Contact name is required for enrichment.' });
+        return;
+      }
+
+      const companyName = clampString(body.companyName, 160);
+      const jobTitle = clampString(body.jobTitle, 140);
+      const existingEmail = clampString(body.existingEmail, 180);
+      const existingPhone = clampString(body.existingPhone, 45);
+      const rawLinkedinUrl = clampString(body.linkedinUrl, 500);
+
+      const toSafeHttpUrl = (raw: unknown): string | undefined => {
+        if (typeof raw !== 'string') return undefined;
+        const trimmed = raw.trim().slice(0, 500);
+        if (!trimmed) return undefined;
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+            return parsed.toString();
+          }
+          return undefined;
+        } catch {
+          return undefined;
+        }
+      };
+
+      const linkedinUrl = toSafeHttpUrl(rawLinkedinUrl);
+
+      const promptLines = [
+        'Search public web sources for business email addresses and work/mobile phone numbers for this contact:',
+        `- Name: ${fullName}`,
+        companyName ? `- Company: ${companyName}` : '- Company: Not specified',
+        jobTitle ? `- Job Title: ${jobTitle}` : '',
+        linkedinUrl ? `- LinkedIn Profile: ${linkedinUrl}` : '',
+        existingEmail ? `- Existing Email on file (for verification context): ${existingEmail}` : '',
+        existingPhone ? `- Existing Phone on file (for verification context): ${existingPhone}` : '',
+        '',
+        'Rules:',
+        '1. Use Google Search to locate publicly listed business emails and phone numbers for this person or their direct company contact page.',
+        '2. NEVER invent, fabricate, or guess personal email addresses or phone numbers. If a candidate email or phone is not found in public search results, do NOT include it.',
+        '3. Rate confidence honestly as "High" (exact match on official site/profile/press release), "Medium" (reputable directory or company switchboard/team inbox), or "Low" (partial or unverified match).',
+        '4. Include the source name and sourceUrl for every returned item when available.',
+        '5. If nothing reliable is found, return empty arrays for emails and phones and explain briefly in summary.',
+        '',
+        'Respond with ONLY a valid JSON object (no markdown commentary) with this exact structure:',
+        '{',
+        '  "summary": "Brief 1-sentence summary of findings.",',
+        '  "emails": [',
+        '    { "value": "name@company.com", "source": "Source name", "sourceUrl": "https://...", "confidence": "High", "note": "Optional short note" }',
+        '  ],',
+        '  "phones": [',
+        '    { "value": "+1 555 0100", "type": "work", "source": "Source name", "sourceUrl": "https://...", "confidence": "Medium", "note": "Optional short note" }',
+        '  ]',
+        '}',
+      ].filter(Boolean);
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: promptLines.join('\n'),
+        system_instruction:
+          'You are a careful B2B contact research assistant. Return strictly factual, publicly sourced business contact details in JSON. Never fabricate or guess contact info.',
+        tools: [{ type: 'google_search' }],
+        store: false,
+      });
+
+      // Extract grounded web citation URLs from model_output annotations
+      const sourcesMap = new Map<string, { url: string; title?: string }>();
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && ann.url) {
+                  const safeUrl = toSafeHttpUrl(ann.url);
+                  if (safeUrl && !sourcesMap.has(safeUrl)) {
+                    sourcesMap.set(safeUrl, {
+                      url: safeUrl,
+                      title: clampString(ann.title, 160) || undefined,
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const rawOutput = String(interaction.output_text ?? '').trim();
+      let parsed: {
+        summary?: unknown;
+        emails?: unknown;
+        phones?: unknown;
+      } = {};
+
+      if (rawOutput) {
+        const stripped = stripMarkdownJsonFences(rawOutput);
+        const startIdx = stripped.indexOf('{');
+        const endIdx = stripped.lastIndexOf('}');
+        const jsonCandidate =
+          startIdx >= 0 && endIdx > startIdx ? stripped.slice(startIdx, endIdx + 1) : stripped;
+        try {
+          parsed = JSON.parse(jsonCandidate) as {
+            summary?: unknown;
+            emails?: unknown;
+            phones?: unknown;
+          };
+        } catch {
+          parsed = {
+            summary: 'Could not parse structured contact candidates from search results.',
+            emails: [],
+            phones: [],
+          };
+        }
+      }
+
+      const normalizeConfidence = (val: unknown): 'High' | 'Medium' | 'Low' => {
+        const s = String(val ?? '').trim().toLowerCase();
+        if (s === 'high') return 'High';
+        if (s === 'low') return 'Low';
+        return 'Medium';
+      };
+
+      const normalizePhoneType = (val: unknown): 'work' | 'mobile' | 'unknown' => {
+        const s = String(val ?? '').trim().toLowerCase();
+        if (s.includes('mobile') || s.includes('cell') || s.includes('whatsapp')) return 'mobile';
+        if (s.includes('work') || s.includes('office') || s.includes('direct') || s.includes('switchboard')) return 'work';
+        return 'unknown';
+      };
+
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+      const seenEmails = new Set<string>();
+      const emails: Array<{
+        value: string;
+        source: string;
+        sourceUrl?: string;
+        confidence: 'High' | 'Medium' | 'Low';
+        note?: string;
+      }> = [];
+
+      if (Array.isArray(parsed.emails)) {
+        for (const item of parsed.emails) {
+          if (!item || typeof item !== 'object') continue;
+          const obj = item as Record<string, unknown>;
+          const value = clampString(obj.value, 180);
+          if (!value || !emailRegex.test(value)) continue;
+          const key = value.toLowerCase();
+          if (seenEmails.has(key)) continue;
+          seenEmails.add(key);
+          emails.push({
+            value,
+            source: clampString(obj.source, 100) || 'Web search',
+            sourceUrl: toSafeHttpUrl(obj.sourceUrl),
+            confidence: normalizeConfidence(obj.confidence),
+            note: clampString(obj.note, 220) || undefined,
+          });
+          if (emails.length >= 6) break;
+        }
+      }
+
+      const seenPhones = new Set<string>();
+      const phones: Array<{
+        value: string;
+        type: 'work' | 'mobile' | 'unknown';
+        source: string;
+        sourceUrl?: string;
+        confidence: 'High' | 'Medium' | 'Low';
+        note?: string;
+      }> = [];
+
+      if (Array.isArray(parsed.phones)) {
+        for (const item of parsed.phones) {
+          if (!item || typeof item !== 'object') continue;
+          const obj = item as Record<string, unknown>;
+          const value = clampString(obj.value, 45);
+          const digitCount = value.replace(/\D/g, '').length;
+          if (!value || digitCount < 7) continue;
+          const key = value.replace(/\D/g, '');
+          if (seenPhones.has(key)) continue;
+          seenPhones.add(key);
+          phones.push({
+            value,
+            type: normalizePhoneType(obj.type),
+            source: clampString(obj.source, 100) || 'Web search',
+            sourceUrl: toSafeHttpUrl(obj.sourceUrl),
+            confidence: normalizeConfidence(obj.confidence),
+            note: clampString(obj.note, 220) || undefined,
+          });
+          if (phones.length >= 6) break;
+        }
+      }
+
+      const sources = Array.from(sourcesMap.values()).slice(0, 8);
+      const summary =
+        clampString(parsed.summary, 400) ||
+        (emails.length > 0 || phones.length > 0
+          ? `Found ${emails.length} email candidate(s) and ${phones.length} phone candidate(s).`
+          : 'No publicly listed email addresses or phone numbers were found.');
+
+      res.json({
+        summary,
+        emails,
+        phones,
+        sources,
+      });
+    } catch (err) {
+      const info = extractReadableGeminiError(err);
+      const safeStatus = toSafeApiHttpStatus(info.statusCode, info.isTransient);
+      console.error('[Contact Enrich Error]', {
+        statusCode: safeStatus,
+        upstreamStatusCode: info.upstreamStatusCode,
+        message: info.message,
+      });
+      res.status(safeStatus).json({
+        error: info.message || 'Failed to enrich contact details.',
+        statusCode: safeStatus,
+      });
+    }
+  });
+
   // Ensure unknown /api/* routes return JSON instead of falling through to SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });

@@ -613,6 +613,39 @@ export async function updateClientContactRecord(
   }
 }
 
+export async function updateClientContactEnrichment(
+  contactId: string,
+  patch: { email?: string; work_phone?: string; mobile?: string }
+): Promise<{ email?: string; work_phone?: string; mobile?: string }> {
+  const updates: Record<string, unknown> = {
+    updated_at: serverTimestamp(),
+  };
+  const applied: { email?: string; work_phone?: string; mobile?: string } = {};
+
+  if (patch.email !== undefined) {
+    const cleanEmail = clamp(patch.email, 180);
+    updates.email = cleanEmail;
+    applied.email = cleanEmail;
+  }
+  if (patch.work_phone !== undefined) {
+    const cleanWorkPhone = clamp(patch.work_phone, 45);
+    updates.work_phone = cleanWorkPhone;
+    applied.work_phone = cleanWorkPhone;
+  }
+  if (patch.mobile !== undefined) {
+    const cleanMobile = clamp(patch.mobile, 45);
+    updates.mobile = cleanMobile;
+    applied.mobile = cleanMobile;
+  }
+
+  try {
+    await updateDoc(doc(db, 'client_contacts', contactId), updates);
+    return applied;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `client_contacts/${contactId}`);
+  }
+}
+
 export async function deleteClientContactRecord(ownerId: string, contactId: string): Promise<void> {
   try {
     const [jobsSnap, notesSnap] = await Promise.all([
